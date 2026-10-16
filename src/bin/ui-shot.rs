@@ -1,10 +1,31 @@
 //! Headless UI renderer: draws the chrome into a framebuffer and writes a PPM,
 //! so the layout can be checked without a compositor. Owner: w3.
 //!
-//! Usage: ui-shot [--tray] [--rows N] [--out /tmp/nox-rs-ui.ppm]
+//! Usage: ui-shot [--tray] [--rows N] [--tip ACTION] [--out /tmp/nox-rs-ui.ppm]
+//!
+//! `--tip ACTION` runs the real hover path (dwell + label + placement) and
+//! paints the resulting panel, so the tooltip can be checked without a
+//! compositor: the output line carries its rect for the gate to assert on.
 use nox_rs::render::{Fonts, Painter};
 use nox_rs::types::{Action, Item, ItemState};
 use nox_rs::{ui, x11};
+use std::time::{Duration, Instant};
+
+/// `--tip` takes the Debug name of an action ("Mirror"), or "share"/"remove"
+/// for the per-row targets.
+fn parse_action(s: &str) -> Option<Action> {
+    let want = s.trim().trim_start_matches("Action::");
+    for a in ui::GLYPH_ACTIONS {
+        if format!("{a:?}").eq_ignore_ascii_case(want) {
+            return Some(a);
+        }
+    }
+    match want.to_ascii_lowercase().as_str() {
+        "share" => Some(Action::ShareRow(0)),
+        "remove" => Some(Action::RemoveRow(0)),
+        _ => None,
+    }
+}
 
 /// Every char drawn by `ui::glyph()` must have a real glyph in the font, or it
 /// shows up as a tofu box. Returns the (action, char) pairs that are missing.
@@ -31,10 +52,15 @@ fn main() {
     let mut tray = false;
     let mut rows: usize = 2;
     let mut out = "/tmp/nox-rs-ui.ppm".to_string();
+    let mut tip: Option<Action> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--tray" => tray = true,
+            "--tip" => {
+                i += 1;
+                tip = args.get(i).and_then(|s| parse_action(s));
+            }
             "--rows" => {
                 i += 1;
                 rows = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2);
@@ -104,6 +130,7 @@ fn main() {
 
     let (w, h) = (l.window.w, l.window.h);
     let mut pix = vec![0u32; (w * h) as usize];
+    let mut tip_line = "tip=none".to_string();
     {
         let mut p = Painter::new(&mut pix, w, h);
         let mut u = ui::Ui::new();
@@ -113,6 +140,20 @@ fn main() {
         u.user = "U10".into();
         u.status = "idle".into();
         u.draw(&mut p, &mut fonts, &l, &items, false);
+        if let Some(a) = tip {
+            // the real path: a hover that started `TIP_DWELL_MS` ago is due
+            u.note_hover(Some(a), Instant::now() - Duration::from_millis(ui::TIP_DWELL_MS as u64));
+            match u.take_tooltip(&l, Instant::now(), &mut fonts) {
+                Some(t) => {
+                    ui::tip_paint(&mut p, &mut fonts, t.at, t.title, &t.hint);
+                    tip_line = format!(
+                        "tip={:?} rect=({},{},{},{}) title={:?} hint={:?}",
+                        t.action, t.at.x, t.at.y, t.at.w, t.at.h, t.title, t.hint
+                    );
+                }
+                None => tip_line = format!("tip=none for {a:?}"),
+            }
+        }
     }
 
     // write a P6 PPM (no image crate needed)
@@ -127,13 +168,14 @@ fn main() {
         std::process::exit(1);
     }
     println!(
-        "ui-shot: {} {}x{} tray={} rows={} video={} (X depth probe: {})",
+        "ui-shot: {} {}x{} tray={} rows={} video={} {} (X depth probe: {})",
         out,
         w,
         h,
         tray,
         rows,
         l.video,
+        tip_line,
         x11::DEPTH_FROM_PARENT
     );
 }

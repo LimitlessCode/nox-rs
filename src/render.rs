@@ -51,20 +51,20 @@ impl Fonts {
     }
 
     pub fn text_w(&mut self, s: &str, px: u8, bold: bool) -> i32 {
-        let mut w = 0f32;
-        let mut prev = ' ';
+        // sum the SAME rounded per-glyph advances that `text_opt` walks with:
+        // the panels are sized from this number and painted by that one, so any
+        // difference (rounding the total instead of each advance) leaves a long
+        // hint clipped at the panel edge.
+        let mut w = 0i32;
         for ch in s.chars() {
             let adv = if ch == '\t' {
                 self.glyph(' ', px, bold).0.advance_width * 4.0
             } else {
-                let m = self.glyph(ch, px, bold).0;
-                m.advance_width
+                self.glyph(ch, px, bold).0.advance_width
             };
-            let _ = prev;
-            w += adv;
-            prev = ch;
+            w += adv.round() as i32;
         }
-        w.round() as i32
+        w
     }
 
     pub fn line_h(px: u8) -> i32 {
@@ -260,5 +260,50 @@ impl<'a> Painter<'a> {
         }
         acc.push('…');
         self.text(f, x, baseline, &acc, px, c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fonts() -> Fonts {
+        Fonts::load(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        )
+        .expect("DejaVuSans must be installed")
+    }
+
+    /// The tip panel is sized from `text_w` and painted by `text`: if the two
+    /// ever disagree the last glyphs are clipped at the panel border.
+    #[test]
+    fn text_w_matches_the_painted_advance() {
+        let mut f = fonts();
+        let samples = [
+            "Volume up",
+            "presses the phone's volume up key",
+            "closes this window and stops the mirror",
+            "armed: every send opens Instagram",
+            "opens Instagram's share sheet for this file",
+            "iiiii",
+            "mmmmm",
+            "|Mi W|",
+            "presses the phone's Home key",
+        ];
+        for px in [9u8, 11, 13] {
+            let mut pix = vec![0u32; 2000 * 40];
+            for s in samples {
+                let measured = f.text_w(s, px, false);
+                let painted = {
+                    let mut p = Painter::new(&mut pix, 2000, 40);
+                    p.text(&mut f, 4, 30, s, px, 0xffffff)
+                };
+                assert_eq!(
+                    measured, painted,
+                    "{s:?} at {px}px: text_w says {measured} but text() paints {painted}"
+                );
+            }
+        }
     }
 }

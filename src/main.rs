@@ -127,6 +127,9 @@ struct App {
     geo: Rect,
     drag: Option<(i32, i32, i32, i32)>,
     mirrors: bool,
+    /// the tooltip overlay: our own child window, raised above the video
+    tip_win: Window,
+    tip_mapped: bool,
 }
 
 impl App {
@@ -163,6 +166,10 @@ impl App {
         )?;
         let mut dnd = dnd::Dnd::new();
         dnd.register(&mut x, win)?;
+        // The tooltip needs a window of its own: the reparented video is an X
+        // child and always stacks above its parent's pixels, so a tooltip drawn
+        // into our framebuffer over the video would never be seen.
+        let tip_win = x.new_child(win, 1, 1, ui::TIPBG)?;
         let mut ui = ui::Ui::new();
         ui.user = format!(
             "U{}",
@@ -187,6 +194,8 @@ impl App {
             geo: Rect::new(x0, y0, base_w, base_h),
             drag: None,
             mirrors: false,
+            tip_win,
+            tip_mapped: false,
         })
     }
 
@@ -263,6 +272,8 @@ impl App {
                 match self.embed.attach(&mut self.x, self.win, at) {
                     Ok(()) => {
                         self.ui.status = "mirror attached".into();
+                        // the reparent puts the video on top of our children
+                        self.x.raise_above(self.tip_win);
                         if self.x.verbose {
                             println!("embedded {:?} at {}", self.embed.child, at);
                         }
@@ -274,6 +285,12 @@ impl App {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// `NOX_TIP=0` turns the tooltips off, for A/B runs and for gates that must
+    /// see nothing move while the pointer rests on a button.
+    fn tips_on(&self) -> bool {
+        std::env::var("NOX_TIP").map(|v| v != "0").unwrap_or(true)
     }
 
     fn mirror_stop(&mut self) {
@@ -317,10 +334,47 @@ impl App {
         self.x.present(self.win);
         self.embed.refit(&mut self.x, l.video);
         self.dirty = false;
+        self.paint_tooltip(&l);
+    }
+
+    /// Paint (or take down) the tooltip overlay. The chrome pass above has
+    /// already been blitted to the X server, so it is safe to re-point the
+    /// shared framebuffer at the tooltip's much smaller size for this pass.
+    fn paint_tooltip(&mut self, l: &ui::Layout) {
+        let now = std::time::Instant::now();
+        // never over a live drag: a tab that follows the pointer is noise, and
+        // during a window move the whole layout is sliding around
+        let tip = if self.tips_on() && self.drag.is_none() && !self.dnd.hovering() {
+            self.ui.take_tooltip(l, now, &mut self.fonts)
+        } else {
+            self.ui.forget_tip(now);
+            None
+        };
+        let Some(t) = tip else {
+            if self.tip_mapped {
+                self.x.unmap(self.tip_win);
+                self.tip_mapped = false;
+            }
+            return;
+        };
+        let (tw, th) = (t.at.w, t.at.h);
+        let pix = self.x.framebuffer(tw as u16, th as u16);
+        let mut p = Painter::new(pix, tw, th);
+        ui::tip_paint(&mut p, &mut self.fonts, Rect::new(0, 0, tw, th), t.title, &t.hint);
+        self.x.move_resize(self.tip_win, t.at);
+        if !self.tip_mapped {
+            self.x.raise_above(self.tip_win);
+            self.x.map(self.tip_win);
+            self.tip_mapped = true;
+        }
+        self.x.present(self.tip_win);
     }
 
     fn set_tray(&mut self, open: bool) {
         self.ui.tray_open = open;
+        // the layout just changed under the pointer: take the tip down and make
+        // the next one wait for a fresh dwell
+        self.ui.forget_tip(std::time::Instant::now());
         let (w, h) = self.ui.window_size(self.base_w, self.base_h, self.tray_w);
         self.geo = Rect::new(self.x0, self.y0, w, h);
         self.x.move_resize(self.win, self.geo);
@@ -418,6 +472,13 @@ impl App {
             if self.q.poll() {
                 self.dirty = true;
             }
+            // a still hover produces no X events, so the dwell has to wake the
+            // loop itself. Never while dragging: the tooltip is suppressed then
+            // and this would spin a repaint every 8 ms.
+            let tips_ok = self.tips_on() && self.drag.is_none() && !self.dnd.hovering();
+            if tips_ok && self.ui.tip_pending(std::time::Instant::now()) {
+                self.dirty = true;
+            }
             if self.dirty {
                 self.redraw();
             }
@@ -433,6 +494,10 @@ impl App {
                 if !self.embed.attached() && self.mirrors {
                     let at = self.layout().video;
                     let _ = self.embed.attach(&mut self.x, self.win, at);
+                    // the reparent puts the video on top of our children: the
+                    // tooltip has to go back above it or a tip over the video
+                    // would be covered
+                    self.x.raise_above(self.tip_win);
                     self.dirty = true;
                 }
                 // a child that died (scrcpy restarted, compositor unmapped it)
@@ -468,15 +533,25 @@ impl App {
         match ev {
             Event::Expose(_) => self.dirty = true,
             Event::ConfigureNotify(c) => {
+                // our own window only: the video child and the tooltip window
+                // are children of ours, and their reconfiguration mirrors back
+                // to us as events carrying *their* position
+                if c.window != self.win {
+                    return;
+                }
                 self.geo = Rect::new(c.x as i32, c.y as i32, c.width as i32, c.height as i32);
                 self.x0 = c.x as i32;
                 self.y0 = c.y as i32;
                 self.dirty = true;
             }
             Event::MotionNotify(m) => {
-                let a = self.ui.hit(&self.layout(), m.event_x as i32, m.event_y as i32, self.q.items.len());
-                if self.ui.hover != Some(a) {
-                    self.ui.hover = Some(a);
+                let a = self.ui.hit(
+                    &self.layout(),
+                    m.event_x as i32,
+                    m.event_y as i32,
+                    self.q.items.len(),
+                );
+                if self.ui.note_hover(Some(a), std::time::Instant::now()) {
                     self.dirty = true;
                 }
                 if let Some((px, py, wx, wy)) = self.drag {
@@ -490,6 +565,9 @@ impl App {
             Event::ButtonPress(b) => {
                 let l = self.layout();
                 let a = self.ui.hit(&l, b.event_x as i32, b.event_y as i32, self.q.items.len());
+                // the click is the answer: drop the tooltip until the pointer
+                // rests on something again
+                self.ui.forget_tip(std::time::Instant::now());
                 if a == Action::DragStart {
                     self.drag = Some((
                         b.root_x as i32,
@@ -502,9 +580,15 @@ impl App {
                 }
             }
             Event::ButtonRelease(_) => self.drag = None,
-            Event::LeaveNotify(_) => {
-                if self.ui.hover.is_some() {
-                    self.ui.hover = None;
+            Event::LeaveNotify(lv) => {
+                // Leaving for one of our own children (the video, or the tooltip
+                // overlay itself) must not drop the hover, or a tip whose corner
+                // reaches the pointer would hide and reappear forever.
+                let inside_tip = self.ui.tip_at().map_or(false, |t| {
+                    let (px, py) = (lv.root_x as i32, lv.root_y as i32);
+                    px >= t.x && px < t.right() && py >= t.y && py < t.bottom()
+                });
+                if !inside_tip && self.ui.note_hover(None, std::time::Instant::now()) {
                     self.dirty = true;
                 }
             }

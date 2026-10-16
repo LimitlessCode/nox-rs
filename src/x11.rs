@@ -164,6 +164,56 @@ impl X {
         let _ = self.conn.flush();
     }
 
+    pub fn unmap(&mut self, win: Window) {
+        let _ = self.conn.unmap_window(win);
+        let _ = self.conn.flush();
+    }
+
+    /// A plain child of `parent` with NO event mask: pointer and button events
+    /// over it propagate up to the ancestor that selected them (us), so it can
+    /// never swallow a click. Used for the tooltip overlay, which has to be a
+    /// window of its own: the reparented video is an X child and always stacks
+    /// above its parent's pixels, so anything drawn into our own framebuffer
+    /// over the video would be hidden.
+    pub fn new_child(
+        &mut self,
+        parent: Window,
+        w: u16,
+        h: u16,
+        bg: u32,
+    ) -> Result<Window, String> {
+        let win = self.conn.generate_id().map_err(|e| format!("{e}"))?;
+        let aux = CreateWindowAux::new().background_pixel(bg);
+        self.conn
+            .create_window(
+                self.depth,
+                win,
+                parent,
+                0,
+                0,
+                w.max(1),
+                h.max(1),
+                0,
+                WindowClass::INPUT_OUTPUT,
+                self.visual,
+                &aux,
+            )
+            .map_err(|e| format!("create_child: {e}"))?
+            .check()
+            .map_err(|e| format!("create_child check: {e}"))?;
+        let _ = self.conn.flush();
+        Ok(win)
+    }
+
+    /// Put `win` on top of its siblings, i.e. above the reparented video child.
+    pub fn raise_above(&mut self, win: Window) {
+        let _ = self.conn.configure_window(
+            win,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
+        let _ = self.conn.flush();
+    }
+
     pub fn move_resize(&mut self, win: Window, r: Rect) {
         let _ = self.conn.configure_window(
             win,

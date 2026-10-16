@@ -11,6 +11,7 @@
 use crate::render::{Fonts, Painter};
 use crate::types::{Action, Item, ItemState, Rect};
 use fontdue::Font;
+use std::time::Instant;
 
 pub const PAD: i32 = 6;
 pub const STRIP: i32 = 46;
@@ -18,6 +19,20 @@ pub const GAP: i32 = 14;
 pub const BTN: i32 = 46;
 pub const PITCH: i32 = 50;
 pub const TRAY_GAP: i32 = 4;
+
+/// How long the pointer has to rest on a button before its tooltip appears.
+/// 400 ms is the usual desktop dwell: long enough not to flash while the
+/// pointer crosses the rail, short enough to feel immediate when it settles.
+pub const TIP_DWELL_MS: u128 = 400;
+/// Gap between the button and its tooltip. Must stay > 0: the pointer sits
+/// inside the button, so a gap guarantees the tooltip is never under the
+/// pointer. Otherwise the tip would take the pointer into a child window and
+/// the LeaveNotify would hide it again, one frame later.
+pub const TIP_GAP: i32 = 8;
+pub const TIP_PAD: i32 = 8;
+const TIP_H: i32 = 38;
+pub const TIP_TITLE_PX: u8 = 11;
+pub const TIP_HINT_PX: u8 = 9;
 
 /// Left rail, top to bottom.
 pub const LEFT: [Action; 9] = [
@@ -187,6 +202,12 @@ pub struct Ui {
     pub status: String,
     pub user: String,
     pub mirrors: bool,
+    /// when the current hover began; `None` while nothing is hovered
+    pub hover_since: Option<Instant>,
+    /// the tooltip for the current hover has already been put on screen
+    pub tip_shown: bool,
+    /// where the overlay window was last placed, in window coordinates
+    pub tip_rect: Option<Rect>,
 }
 
 impl Default for Ui {
@@ -200,6 +221,9 @@ impl Default for Ui {
             status: String::new(),
             user: "?".into(),
             mirrors: true,
+            hover_since: None,
+            tip_shown: false,
+            tip_rect: None,
         }
     }
 }
@@ -250,6 +274,77 @@ impl Ui {
         Action::None
     }
 
+    /// Record the hovered action. A change (including to/from nothing) restarts
+    /// the dwell and takes any tooltip off screen. Returns true when it changed,
+    /// so the caller knows to repaint.
+    pub fn note_hover(&mut self, a: Option<Action>, now: Instant) -> bool {
+        let a = match a {
+            Some(Action::None) | None => None,
+            other => other,
+        };
+        if self.hover == a {
+            return false;
+        }
+        self.hover = a;
+        self.hover_since = a.map(|_| now);
+        self.tip_shown = false;
+        true
+    }
+
+    /// Take the tooltip off screen and make the next one wait for a full dwell
+    /// (used after a click, when the window is about to move or resize).
+    pub fn forget_tip(&mut self, now: Instant) {
+        self.tip_shown = false;
+        self.tip_rect = None;
+        if self.hover.is_some() {
+            self.hover_since = Some(now);
+        }
+    }
+
+    /// Where the tooltip overlay is, if it is up. Used to tell a real pointer
+    /// exit from the pointer crossing into the overlay's own window.
+    pub fn tip_at(&self) -> Option<Rect> {
+        self.tip_rect
+    }
+
+    /// True once the pointer has rested on a button for the dwell time and the
+    /// tooltip has not been drawn yet. The event loop uses this to wake up even
+    /// though no X event arrives during a still hover.
+    pub fn tip_pending(&self, now: Instant) -> bool {
+        match (self.hover, self.hover_since) {
+            (Some(_), Some(t)) if !self.tip_shown => {
+                now.duration_since(t).as_millis() >= TIP_DWELL_MS
+            }
+            _ => false,
+        }
+    }
+
+    /// The tooltip to show right now, or `None` to leave it hidden. Marks the
+    /// tip as drawn so `tip_pending` settles after exactly one extra repaint.
+    pub fn take_tooltip(&mut self, l: &Layout, now: Instant, f: &mut Fonts) -> Option<Tip> {
+        if !self.tip_pending(now) {
+            return None;
+        }
+        let a = self.hover?;
+        let (title, hint) = hover_label(a, self)?;
+        let anchor = anchor_of(l, a)?;
+        let want = f
+            .text_w(title, TIP_TITLE_PX, false)
+            .max(f.text_w(&hint, TIP_HINT_PX, false))
+            + 2 * TIP_PAD;
+        // never wider than the window: long hints get an ellipsis in tip_paint
+        let tw = want.clamp(80, (l.window.w - 2 * TIP_GAP - TIP_GAP).max(80));
+        let at = tip_place(l, anchor, tw, TIP_H);
+        self.tip_shown = true;
+        self.tip_rect = Some(at);
+        Some(Tip {
+            action: a,
+            title,
+            hint,
+            at,
+        })
+    }
+
     pub fn draw(
         &mut self,
         p: &mut Painter,
@@ -269,6 +364,8 @@ pub const HOVER: u32 = crate::render::rgb(0x2d, 0x38, 0x4a);
 pub const FG: u32 = crate::render::rgb(0xdc, 0xdc, 0xdc);
 pub const DIM: u32 = crate::render::rgb(0x8a, 0x8a, 0x8f);
 pub const ACC: u32 = crate::render::rgb(0x4f, 0x9d, 0xf7);
+pub const TIPBG: u32 = crate::render::rgb(0x08, 0x08, 0x0b);
+pub const TIPEDGE: u32 = crate::render::rgb(0x46, 0x52, 0x6a);
 pub const OK: u32 = crate::render::rgb(0x4c, 0xaf, 0x50);
 pub const WARN: u32 = crate::render::rgb(0xd0, 0x50, 0x50);
 pub const WHITE: u32 = crate::render::rgb(0xff, 0xff, 0xff);
@@ -379,6 +476,107 @@ fn media_id(it: &Item) -> &str {
         .as_deref()
         .and_then(|u| u.rsplit('/').next())
         .unwrap_or("")
+}
+
+// ---------------------------------------------------------------- tooltips
+
+/// A tooltip that is ready to be painted: the label, the hint, and where the
+/// overlay window for it goes (window-relative).
+#[derive(Clone, Debug)]
+pub struct Tip {
+    pub action: Action,
+    pub title: &'static str,
+    pub hint: String,
+    pub at: Rect,
+}
+
+/// The button a tooltip points at.
+pub fn anchor_of(l: &Layout, a: Action) -> Option<Rect> {
+    match a {
+        Action::ShareRow(i) => l.rows.get(i).map(|(_, share, _)| *share),
+        Action::RemoveRow(i) => l.rows.get(i).map(|(_, _, rm)| *rm),
+        other => l.find(other),
+    }
+}
+
+/// What a button means: a short title plus one line of hint. Mentions the
+/// current state where the button is a toggle, so a hover answers "what does
+/// this do" and "which way is it set" at once.
+pub fn hover_label(a: Action, ui: &Ui) -> Option<(&'static str, String)> {
+    let t = |title: &'static str, hint: &str| Some((title, hint.to_string()));
+    match a {
+        Action::Power => t("Power", "sleeps or wakes the phone"),
+        Action::VolUp => t("Volume up", "presses the phone's volume up"),
+        Action::VolDown => t("Volume down", "presses the phone's volume down"),
+        Action::Mute => t("Mute", "toggles the phone's mute"),
+        Action::Home => t("Home", "presses the phone's Home key"),
+        Action::Back => t("Back", "presses the phone's Back key"),
+        Action::Recents => t("Recents", "opens the phone's app switcher"),
+        Action::TypeInput => t("Type", "sends text to the phone (not wired yet)"),
+        Action::Rotate => t("Rotate", "rotates the phone's screen"),
+        Action::ScreenOff => t("Screen off", "turns the phone's display off"),
+        Action::Mirror => t(
+            "Mirror",
+            if ui.mirrors {
+                "live feed is on - click to stop it"
+            } else {
+                "live feed is off - click to start it"
+            },
+        ),
+        Action::Transfers => t(
+            "Transfers",
+            if ui.tray_open {
+                "hides the transfer panel"
+            } else {
+                "shows the transfer panel (widens the window)"
+            },
+        ),
+        Action::PickFiles => t("Send files", "picks files on this PC to send"),
+        Action::ArmIg => t(
+            "Instagram",
+            if ui.arm_ig {
+                "armed: every send opens Instagram"
+            } else {
+                "click to arm sending to Instagram"
+            },
+        ),
+        Action::ClearDone => t("Clear", "drops the finished rows from the list"),
+        Action::DragStart => t("Move", "drag to move this window"),
+        Action::Quit => t("Quit", "closes this window and stops the mirror"),
+        Action::ShareRow(_) => t("Share", "opens Instagram's share sheet for this file"),
+        Action::RemoveRow(_) => t("Remove", "takes this row off the list"),
+        Action::None => None,
+    }
+}
+
+/// Next to the button, on whichever side has room, clamped into the window.
+/// The gap also guarantees the tooltip never covers the button: the pointer is
+/// inside the button, so a tip under it would steal the pointer into a child
+/// window and the resulting LeaveNotify would hide the tip one frame later.
+pub fn tip_place(l: &Layout, anchor: Rect, tw: i32, th: i32) -> Rect {
+    let right = anchor.right() + TIP_GAP;
+    let left = anchor.x - TIP_GAP - tw;
+    let x = if right + tw <= l.window.w {
+        right
+    } else if left >= 0 {
+        left
+    } else {
+        (l.window.w - TIP_GAP - tw).max(0)
+    };
+    let y = (anchor.y + (anchor.h - th) / 2)
+        .min(l.window.h - th)
+        .max(0);
+    Rect::new(x, y, tw, th)
+}
+
+/// Paint the tooltip panel. `r` is the whole of its own little window, so the
+/// text can never be clipped by a neighbouring surface.
+pub fn tip_paint(p: &mut Painter, f: &mut Fonts, r: Rect, title: &str, hint: &str) {
+    p.round_rect(r, TIPBG, 6);
+    p.border(r, TIPEDGE, 1);
+    let inner = r.w - 2 * TIP_PAD;
+    text_fit_top(p, f, r.x + TIP_PAD, r.y + 5, title, TIP_TITLE_PX, FG, inner);
+    text_fit_top(p, f, r.x + TIP_PAD, r.y + 21, hint, TIP_HINT_PX, DIM, inner);
 }
 
 pub(crate) fn draw_impl(
@@ -678,5 +876,165 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "glyphs absent from DejaVuSans: {missing:?}");
+    }
+
+    const REG: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    const BOLD: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+
+    fn fonts() -> Fonts {
+        Fonts::load(REG, BOLD).expect("DejaVuSans must be installed")
+    }
+
+    /// (d) every hoverable button has a non-empty tooltip, and every tooltip
+    /// sits inside the window without covering the button it describes.
+    #[test]
+    fn tooltips_cover_every_button_and_never_cover_it() {
+        let mut f = fonts();
+        for tray in [false, true] {
+            let l = build(base_w(), BASE_H, tray, TRAY_W, 3);
+            let mut ui = Ui::new();
+            ui.tray_open = tray;
+            let mut actions: Vec<Action> = GLYPH_ACTIONS.to_vec();
+            if !l.rows.is_empty() {
+                // per-row targets only exist while the tray is open
+                actions.push(Action::ShareRow(0));
+                actions.push(Action::RemoveRow(0));
+            }
+            for a in actions {
+                let (title, hint) = hover_label(a, &ui)
+                    .unwrap_or_else(|| panic!("no tooltip for {a:?} (tray={tray})"));
+                assert!(!title.is_empty(), "{a:?} has an empty title");
+                assert!(!hint.is_empty(), "{a:?} has an empty hint");
+                let anchor = anchor_of(&l, a)
+                    .unwrap_or_else(|| panic!("no button for {a:?} (tray={tray})"));
+                let want = f
+                    .text_w(title, TIP_TITLE_PX, false)
+                    .max(f.text_w(&hint, TIP_HINT_PX, false))
+                    + 2 * TIP_PAD;
+                let at = tip_place(&l, anchor, want, TIP_H);
+                assert!(
+                    at.x >= l.window.x
+                        && at.y >= l.window.y
+                        && at.right() <= l.window.right()
+                        && at.bottom() <= l.window.bottom(),
+                    "tooltip {at} for {a:?} escapes window {}",
+                    l.window
+                );
+                assert!(
+                    !intersects(at, anchor),
+                    "tooltip {at} for {a:?} covers its own button {anchor}"
+                );
+            }
+        }
+        assert!(hover_label(Action::None, &Ui::new()).is_none(), "None is not a button");
+    }
+
+    /// (f) the panel is sized from the font metrics and painted by the same
+    /// code: if the two ever disagree the last glyphs get clipped at the border.
+    /// (That bug shipped once: a hint reading "...volume up k".) Paint every
+    /// tooltip against an empty-panel reference and check the ink of the text
+    /// sits inside the panel with its padding, and that nothing was truncated.
+    #[test]
+    fn tip_text_never_touches_the_border() {
+        let mut f = fonts();
+        let l = build(base_w(), BASE_H, true, TRAY_W, 3);
+        let dwell = std::time::Duration::from_millis(TIP_DWELL_MS as u64);
+        let mut actions: Vec<Action> = GLYPH_ACTIONS.to_vec();
+        actions.push(Action::ShareRow(0));
+        actions.push(Action::RemoveRow(0));
+        for a in actions {
+            let mut ui = Ui::new();
+            ui.tray_open = true;
+            let t0 = Instant::now();
+            ui.note_hover(Some(a), t0);
+            let t = ui
+                .take_tooltip(&l, t0 + dwell, &mut f)
+                .unwrap_or_else(|| panic!("no tooltip for {a:?}"));
+            let (tw, th) = (t.at.w, t.at.h);
+            let r = Rect::new(0, 0, tw, th);
+            let mut pix = vec![0u32; (tw * th) as usize];
+            let mut ref_pix = vec![0u32; (tw * th) as usize];
+            {
+                let mut p = Painter::new(&mut pix, tw, th);
+                tip_paint(&mut p, &mut f, r, t.title, &t.hint);
+            }
+            {
+                let mut p = Painter::new(&mut ref_pix, tw, th);
+                tip_paint(&mut p, &mut f, r, "", "");
+            }
+            let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+            for i in 0..(tw * th) as usize {
+                if pix[i] != ref_pix[i] {
+                    let x = i as i32 % tw;
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            assert!(lo != i32::MAX, "{a:?}: the tooltip painted no text");
+            assert!(lo >= TIP_PAD - 2, "{a:?}: text starts at {lo}, inside the border");
+            assert!(
+                hi <= tw - TIP_PAD + 1,
+                "{a:?}: text ink reaches {hi} in a {tw}px panel ({}, {}), so it is clipped \
+                 by the border at {}",
+                t.title,
+                t.hint,
+                tw - 1
+            );
+            // and it must not have been shortened to fit either
+            for (s, px) in [(t.title, TIP_TITLE_PX), (t.hint.as_str(), TIP_HINT_PX)] {
+                assert!(
+                    f.text_w(s, px, false) <= tw - 2 * TIP_PAD,
+                    "{a:?}: {s:?} is wider than the panel and would be ellipsised"
+                );
+            }
+        }
+    }
+
+    /// (e) the dwell: nothing before TIP_DWELL_MS, the tip after, one repaint
+    /// per appearance, and a new hover restarts the clock.
+    #[test]
+    fn tooltip_waits_for_the_dwell() {
+        let l = build(base_w(), BASE_H, false, TRAY_W, 0);
+        let mut f = fonts();
+        let mut ui = Ui::new();
+        let ms = |n: u128| std::time::Duration::from_millis(n as u64);
+        let t0 = Instant::now();
+
+        assert!(ui.note_hover(Some(Action::Home), t0), "hover change repaints");
+        assert!(!ui.note_hover(Some(Action::Home), t0), "same hover is a no-op");
+        assert!(!ui.tip_pending(t0));
+        assert!(ui.take_tooltip(&l, t0, &mut f).is_none(), "no tip at once");
+        assert!(!ui.tip_pending(t0 + ms(TIP_DWELL_MS - 1)), "not yet");
+
+        let t2 = t0 + ms(TIP_DWELL_MS);
+        assert!(ui.tip_pending(t2));
+        let tip = ui.take_tooltip(&l, t2, &mut f).expect("tip after the dwell");
+        assert_eq!(tip.action, Action::Home);
+        assert!(
+            !intersects(tip.at, l.find(Action::Home).unwrap()),
+            "the tip must not sit on its own button"
+        );
+        assert!(!ui.tip_pending(t2), "one repaint per appearance");
+
+        // hovering another button takes the old tip away and restarts the clock
+        assert!(ui.note_hover(Some(Action::Back), t2));
+        assert!(!ui.tip_shown);
+        assert!(!ui.tip_pending(t2));
+        let t3 = t2 + ms(TIP_DWELL_MS);
+        assert_eq!(ui.take_tooltip(&l, t3, &mut f).unwrap().action, Action::Back);
+
+        // leaving the chrome, or the video/tray gaps, hides it for good
+        assert!(ui.note_hover(None, t3));
+        assert!(ui.take_tooltip(&l, t3 + ms(5000), &mut f).is_none());
+        assert!(!ui.note_hover(Some(Action::None), t3), "None == nothing hovered");
+        assert!(!ui.tip_pending(t3 + ms(5000)));
+
+        // clicking takes it away until the pointer rests again
+        ui.note_hover(Some(Action::Home), t3);
+        assert!(ui.tip_pending(t3 + ms(TIP_DWELL_MS)));
+        ui.forget_tip(t3 + ms(TIP_DWELL_MS));
+        assert!(!ui.tip_pending(t3 + ms(TIP_DWELL_MS)));
+        assert!(ui.take_tooltip(&l, t3 + ms(TIP_DWELL_MS + 10), &mut f).is_none());
+        assert!(ui.tip_pending(t3 + ms(2 * TIP_DWELL_MS + 10)));
     }
 }
