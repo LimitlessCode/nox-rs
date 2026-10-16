@@ -1,15 +1,28 @@
 //! Headless UI renderer: draws the chrome into a framebuffer and writes a PPM,
-//! so the layout can be checked without a compositor. Owner: w3.
+//! so the layout can be checked without a compositor.
 //!
-//! Usage: ui-shot [--tray] [--rows N] [--tip ACTION] [--out /tmp/nox-rs-ui.ppm]
+//! Usage: ui-shot [--tray] [--rows N] [--tip ACTION] [--out PATH]
+//!                 [--icons [PACK]] [--settings [PACK]]
 //!
 //! `--tip ACTION` runs the real hover path (dwell + label + placement) and
 //! paints the resulting panel, so the tooltip can be checked without a
 //! compositor: the output line carries its rect for the gate to assert on.
+//!
+//! `--icons [PACK]` and `--settings [PACK]` render the pack contact sheet and
+//! the pop-out settings panel through the real painter into a PNG. Both are
+//! completely headless: no X connection is opened at all.
 use nox_rs::render::{Fonts, Painter};
 use nox_rs::types::{Action, Item, ItemState};
-use nox_rs::{ui, x11};
+use nox_rs::{icons, icons_gen, ui, x11};
 use std::time::{Duration, Instant};
+
+// `src/settings.rs` is a library module (`nox_rs::settings`, see
+// docs/ICONS-INTERFACE.md) -- the same one main.rs paints. Nothing here is
+// duplicated: the panel is drawn through its real public API.
+use nox_rs::settings;
+
+const REG: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const BOLD: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 
 /// `--tip` takes the Debug name of an action ("Mirror"), or "share"/"remove"
 /// for the per-row targets.
@@ -47,32 +60,228 @@ fn check_glyphs(path: &str) -> Vec<(Action, char)> {
     missing
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut tray = false;
-    let mut rows: usize = 2;
-    let mut out = "/tmp/nox-rs-ui.ppm".to_string();
-    let mut tip: Option<Action> = None;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--tray" => tray = true,
-            "--tip" => {
-                i += 1;
-                tip = args.get(i).and_then(|s| parse_action(s));
-            }
-            "--rows" => {
-                i += 1;
-                rows = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2);
-            }
-            "--out" => {
-                i += 1;
-                out = args.get(i).cloned().unwrap_or(out);
-            }
-            _ => {}
+/// Consume the optional pack argument after `--icons` / `--settings`, or fall
+/// back to the default pack. A following `--flag` is never taken as a pack.
+fn take_pack(args: &[String], i: &mut usize) -> String {
+    if let Some(a) = args.get(*i + 1) {
+        if !a.starts_with("--") {
+            *i += 1;
+            return a.clone();
         }
-        i += 1;
     }
+    icons::default_pack().to_string()
+}
+
+fn load_fonts() -> Fonts {
+    match Fonts::load(REG, BOLD) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("ui-shot: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- text helper
+//
+// Same correction as `ui::text_top`: Painter::text positions glyphs with the
+// fontdue `ymin` inverted, so pass `top + ascent - 2*(ymin+height)` per glyph.
+
+fn ascent(f: &fontdue::Font, px: u8) -> i32 {
+    f.horizontal_line_metrics(px as f32)
+        .map(|m| m.ascent.abs().round() as i32)
+        .unwrap_or((px as i32 * 3) / 4)
+}
+
+fn text_top(
+    p: &mut Painter,
+    f: &mut Fonts,
+    x: i32,
+    top: i32,
+    s: &str,
+    px: u8,
+    bold: bool,
+    c: u32,
+) -> i32 {
+    let a = ascent(if bold { &f.bold } else { &f.regular }, px);
+    let mut pen = x;
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        let m = if bold {
+            f.bold.metrics(ch, px as f32)
+        } else {
+            f.regular.metrics(ch, px as f32)
+        };
+        let off = m.ymin + m.height as i32;
+        let cs = ch.encode_utf8(&mut buf);
+        p.text(f, pen, top + a - 2 * off, cs, px, c);
+        pen += m.advance_width.round() as i32;
+    }
+    pen - x
+}
+
+// ---------------------------------------------------------------- PNG writer
+//
+// A dependency-free PNG: zlib with *stored* deflate blocks (BTYPE=00), RGB8.
+// That is a fully valid PNG stream, just uncompressed, which is plenty for a
+// few hundred kilobytes of screenshot.
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Write `rgb` (w*h*3 bytes) as an RGB8 PNG.
+fn write_png(path: &str, w: u32, h: u32, rgb: &[u8]) -> std::io::Result<()> {
+    let stride = (w * 3) as usize;
+    let mut raw = Vec::with_capacity((stride + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0u8); // filter: none
+        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
+    }
+
+    let mut z: Vec<u8> = vec![0x78, 0x01]; // zlib, deflate, 32K window
+    let mut i = 0;
+    while i < raw.len() {
+        let n = (raw.len() - i).min(65535);
+        let last = i + n == raw.len();
+        z.push(if last { 1 } else { 0 }); // BFINAL + BTYPE=00, byte aligned
+        z.extend_from_slice(&(n as u16).to_le_bytes());
+        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        z.extend_from_slice(&raw[i..i + n]);
+        i += n;
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // depth 8, colour type 2 (RGB)
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    png_chunk(&mut out, b"IDAT", &z);
+    png_chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out)
+}
+
+fn rgb_bytes(pix: &[u32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(pix.len() * 3);
+    for &c in pix {
+        v.push(((c >> 16) & 0xff) as u8);
+        v.push(((c >> 8) & 0xff) as u8);
+        v.push((c & 0xff) as u8);
+    }
+    v
+}
+
+// ---------------------------------------------------------------- jobs
+
+/// The icon contact sheet: 18 columns, each showing the pack's icon at 34, 26
+/// and 18 px with the canonical name underneath.
+fn run_icons(pack: &str, out: Option<&str>) {
+    if !icons::has_pack(pack) {
+        eprintln!("ui-shot: unknown pack {pack:?}");
+        std::process::exit(2);
+    }
+    let out = out
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("assets/icons-app-{pack}.png"));
+
+    let canons = icons_gen::CANON;
+    let n = canons.len();
+    let col_w = 64;
+    let margin = 12;
+    let y34 = 48;
+    let y26 = y34 + 34 + 8;
+    let y18 = y26 + 26 + 8;
+    let name_top = y18 + 18 + 6;
+    let w = margin * 2 + col_w * n as i32;
+    let h = name_top + 14 + margin;
+
+    let mut fonts = load_fonts();
+    let mut pix = vec![0u32; (w * h) as usize];
+    {
+        let mut p = Painter::new(&mut pix, w, h);
+        p.clear(ui::BG);
+        text_top(&mut p, &mut fonts, margin, 12, &format!("ICONS  {pack}"), 14, true, ui::FG);
+        for (ci, canon) in canons.iter().enumerate() {
+            let cx = margin + ci as i32 * col_w;
+            for (px, y) in [(icons::BIG_PX, y34), (icons::RAIL_PX, y26), (icons::ROW_PX, y18)] {
+                if let Some(m) = icons::lookup(canon, pack, px) {
+                    let x = cx + (col_w - m.w as i32) / 2;
+                    p.blit_alpha(&m, x, y, ui::FG, 255);
+                }
+            }
+            let tw = fonts.text_w(canon, 9, false);
+            text_top(&mut p, &mut fonts, cx + (col_w - tw) / 2, name_top, canon, 9, false, ui::DIM);
+        }
+    }
+
+    if let Err(e) = write_png(&out, w as u32, h as u32, &rgb_bytes(&pix)) {
+        eprintln!("ui-shot: {e}");
+        std::process::exit(1);
+    }
+    println!("icons={pack} n={n} sizes=34,26,18 out={out}");
+}
+
+/// The pop-out settings panel at its exact toplevel size.
+fn run_settings(pack: &str, out: Option<&str>) {
+    if !icons::has_pack(pack) {
+        eprintln!("ui-shot: unknown pack {pack:?}");
+        std::process::exit(2);
+    }
+    let out = out
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("assets/icons-settings-{pack}.png"));
+
+    let (w, h) = settings::fixed_size();
+    let mut fonts = load_fonts();
+    let mut s = settings::Settings::new();
+    let mut pix = vec![0u32; (w * h) as usize];
+    {
+        let mut p = Painter::new(&mut pix, w, h);
+        s.draw(&mut p, &mut fonts, pack);
+    }
+
+    if let Err(e) = write_png(&out, w as u32, h as u32, &rgb_bytes(&pix)) {
+        eprintln!("ui-shot: {e}");
+        std::process::exit(1);
+    }
+    println!(
+        "settings={pack} size={w}x{h} rows={} out={out}",
+        icons::packs().len()
+    );
+}
+
+/// The existing chrome shot: unchanged behaviour and stdout line.
+fn run_chrome(tray: bool, rows: usize, out: Option<String>, tip: Option<Action>) {
+    let out = out.unwrap_or_else(|| "/tmp/nox-rs-ui.ppm".to_string());
 
     let base_h = 982;
     let pad = ui::PAD;
@@ -105,7 +314,7 @@ fn main() {
     // Prove the glyph table against the same font the painter uses: a codepoint
     // DejaVuSans lacks renders as a tofu box, so refuse to write an image with
     // one. This is the headless equivalent of eyeballing every button.
-    let missing = check_glyphs("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    let missing = check_glyphs(REG);
     if !missing.is_empty() {
         for (a, ch) in &missing {
             eprintln!(
@@ -117,16 +326,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let mut fonts = match Fonts::load(
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("ui-shot: {e}");
-            std::process::exit(1);
-        }
-    };
+    let mut fonts = load_fonts();
 
     let (w, h) = (l.window.w, l.window.h);
     let mut pix = vec![0u32; (w * h) as usize];
@@ -178,4 +378,47 @@ fn main() {
         tip_line,
         x11::DEPTH_FROM_PARENT
     );
+}
+
+enum Job {
+    Chrome,
+    Icons(String),
+    Settings(String),
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut tray = false;
+    let mut rows: usize = 2;
+    let mut out: Option<String> = None;
+    let mut tip: Option<Action> = None;
+    let mut job = Job::Chrome;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tray" => tray = true,
+            "--tip" => {
+                i += 1;
+                tip = args.get(i).and_then(|s| parse_action(s));
+            }
+            "--rows" => {
+                i += 1;
+                rows = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2);
+            }
+            "--out" => {
+                i += 1;
+                out = args.get(i).cloned();
+            }
+            "--icons" => job = Job::Icons(take_pack(&args, &mut i)),
+            "--settings" => job = Job::Settings(take_pack(&args, &mut i)),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    match job {
+        Job::Icons(pack) => run_icons(&pack, out.as_deref()),
+        Job::Settings(pack) => run_settings(&pack, out.as_deref()),
+        Job::Chrome => run_chrome(tray, rows, out, tip),
+    }
 }

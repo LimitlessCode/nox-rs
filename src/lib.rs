@@ -7,6 +7,7 @@ pub mod icons;
 pub mod icons_gen;
 pub mod queue;
 pub mod render;
+pub mod settings;
 pub mod transfer;
 pub mod types;
 pub mod ui;

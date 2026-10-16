@@ -420,7 +420,7 @@ pub fn glyph(a: Action) -> &'static str {
 /// fontdue's `ascent` is the distance from the top of the line to the baseline.
 /// A top-left origin therefore needs `top + ascent` to become a real baseline
 /// (`.abs()` keeps us correct whether the font reports it positive or negative).
-fn ascent(f: &Font, px: u8) -> i32 {
+pub(crate) fn ascent(f: &Font, px: u8) -> i32 {
     f.horizontal_line_metrics(px as f32)
         .map(|m| m.ascent.abs().round() as i32)
         .unwrap_or((px as i32 * 3) / 4)
@@ -434,7 +434,7 @@ fn ascent(f: &Font, px: u8) -> i32 {
 /// `baseline - ymin - height`. Passing `baseline - 2*(ymin+height)` per glyph
 /// cancels that error; without it caps and x-height letters land at different
 /// heights and descenders ride up into the line above.
-fn text_top(
+pub(crate) fn text_top(
     p: &mut Painter,
     f: &mut Fonts,
     x: i32,
