@@ -532,6 +532,7 @@ pub fn hover_label(a: Action, ui: &Ui) -> Option<(&'static str, String)> {
             },
         ),
         Action::PickFiles => t("Send files", "picks files on this PC to send"),
+        Action::Settings => t("Settings", "opens the panel: icon pack and options"),
         Action::ArmIg => t(
             "Instagram",
             if ui.arm_ig {
