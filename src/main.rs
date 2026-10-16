@@ -5,7 +5,7 @@
 //! its window is reparented into ours as a child, so it renders on top of our
 //! pixels. Nothing on this thread may fork/exec or block: the compositor is
 //! queried over its IPC socket and every adb call lives on a worker thread.
-use nox_rs::{dnd, embed, hypr, queue, render, transfer, types, ui, x11};
+use nox_rs::{dnd, embed, hypr, icons, queue, render, settings, transfer, types, ui, x11};
 
 use render::{Fonts, Painter};
 use types::{Action, Rect};
@@ -19,6 +19,39 @@ use x11rb::protocol::Event;
 const SCRCPY_PIDFILE: &str = "/tmp/nox-scrcpy.pid";
 const GUI_PIDFILE: &str = "/tmp/nox.pid";
 const LOG: &str = "/tmp/nox-rs.log";
+
+/// Where the chosen icon pack is remembered between runs. `NOX_ICONS` still
+/// wins over it, so a gate can always force a pack.
+fn pack_conf_path() -> std::path::PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
+        format!(
+            "{}/.config",
+            std::env::var("HOME").unwrap_or_else(|_| "/home/user".into())
+        )
+    });
+    std::path::Path::new(&base).join("pixel-nox").join("icons.conf")
+}
+
+/// The remembered pack, or None when there is no readable config yet.
+fn read_pack_conf() -> Option<String> {
+    let s = std::fs::read_to_string(pack_conf_path()).ok()?;
+    let p = s.trim().to_string();
+    // a hand-edited file with a bogus id must not become the active pack
+    if icons::has_pack(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Remember `pack`. The panel reports the outcome; a failure is never fatal.
+fn write_pack_conf(pack: &str) -> std::io::Result<()> {
+    let path = pack_conf_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, format!("{pack}\n"))
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -130,12 +163,20 @@ struct App {
     /// the tooltip overlay: our own child window, raised above the video
     tip_win: Window,
     tip_mapped: bool,
+    /// the pop-out settings panel: a SECOND managed toplevel, created once and
+    /// mapped only while `settings.open`. Its own framebuffer pass draws it.
+    settings_win: Window,
+    settings: settings::Settings,
+    settings_mapped: bool,
+    settings_dirty: bool,
 }
 
 impl App {
     fn new() -> Result<App, String> {
         let cfg = Arc::new(transfer::Cfg::from_env());
         let title = std::env::var("NOX_TITLE").unwrap_or_else(|_| "PIXELNOX".into());
+        let settings_title = format!("{title} SETTINGS");
+        let (sw, sh) = settings::fixed_size();
         let base_h = env_i("NOX_HEIGHT", 982);
         let pad = ui::PAD;
         let vh = base_h - 2 * pad;
@@ -144,8 +185,11 @@ impl App {
         let tray_w = env_i("NOX_TRAY_W", 300);
 
         let mut x = X::connect()?;
-        // Hyprland must float us (a tiling compositor would tile a plain toplevel)
-        let rule = hypr::apply_float_rules(&title);
+        // Hyprland must float us (a tiling compositor would tile a plain
+        // toplevel). BOTH toplevels go out in one call: the assignment behind
+        // `apply_rules` replaces `windowrulev2` wholesale, so a second call
+        // would silently drop the first window's rule.
+        let rule = hypr::apply_rules(&[&title, &settings_title]);
         if x.verbose {
             println!("hypr rules: {:?}", rule);
         }
@@ -160,6 +204,17 @@ impl App {
         x.move_resize(win, Rect::new(x0, y0, base_w, base_h));
         x.map(win);
 
+        // The panel gets its own toplevel: the reparented video is an X child
+        // and always stacks above its parent's pixels, so a panel drawn into
+        // our framebuffer over the video would never be seen. It is placed to
+        // the RIGHT of the mirror (clear of the rail that opened it) and below
+        // the waybar strip, then left unmapped until the user asks for it.
+        let settings_win =
+            x.new_window(&settings_title, "pixel-nox-settings", sw as u16, sh as u16)?;
+        let sx = (mon_w - sw - 24).max(0);
+        let sy = (top + 24).max(top);
+        x.move_resize(settings_win, Rect::new(sx, sy, sw, sh));
+
         let fonts = Fonts::load(
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -171,10 +226,34 @@ impl App {
         // into our framebuffer over the video would never be seen.
         let tip_win = x.new_child(win, 1, 1, ui::TIPBG)?;
         let mut ui = ui::Ui::new();
+        // `NOX_ICONS` (applied by Ui::new) beats the remembered choice
+        let mut pack_from = "default";
+        if std::env::var("NOX_ICONS").is_err() {
+            if let Some(p) = read_pack_conf() {
+                ui.set_pack(&p);
+                pack_from = "icons.conf";
+            }
+        } else {
+            pack_from = "NOX_ICONS";
+        }
+        eprintln!(
+            "icons: pack={} ({pack_from}; conf={})",
+            ui.pack,
+            pack_conf_path().display()
+        );
         ui.user = format!(
             "U{}",
             transfer::current_user(&cfg).unwrap_or_else(|_| "?".into())
         );
+        // NOX_SETTINGS_OPEN=1 starts with the panel already up (headless gates)
+        let settings_open = std::env::var("NOX_SETTINGS_OPEN")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let mut settings = settings::Settings::new();
+        settings.open = settings_open;
+        if settings_open {
+            x.map(settings_win);
+        }
         Ok(App {
             x,
             win,
@@ -196,6 +275,10 @@ impl App {
             mirrors: false,
             tip_win,
             tip_mapped: false,
+            settings_win,
+            settings,
+            settings_mapped: settings_open,
+            settings_dirty: true,
         })
     }
 
@@ -370,6 +453,67 @@ impl App {
         self.x.present(self.tip_win);
     }
 
+    /// Paint the settings panel, if it is open. Same SHM framebuffer as the
+    /// chrome and the tooltip, re-pointed at the panel's size for this pass.
+    fn paint_settings(&mut self) {
+        self.settings_dirty = false;
+        if !self.settings.open || !self.settings_mapped {
+            return;
+        }
+        let (w, h) = settings::fixed_size();
+        let pack = self.ui.pack.clone();
+        let pix = self.x.framebuffer(w as u16, h as u16);
+        let mut p = Painter::new(pix, w, h);
+        self.settings.draw(&mut p, &mut self.fonts, &pack);
+        self.x.present(self.settings_win);
+    }
+
+    /// Map or unmap the panel. Mapping is what "pop out" means: the window is
+    /// a real managed toplevel, so it can hang outside the chrome's bounds.
+    fn panel_set_open(&mut self, open: bool) {
+        if self.settings.open == open {
+            return;
+        }
+        self.settings.open = open;
+        self.settings.hover = None;
+        if open {
+            self.x.map(self.settings_win);
+            self.settings_mapped = true;
+            self.settings_dirty = true;
+        } else {
+            self.x.unmap(self.settings_win);
+            self.settings_mapped = false;
+        }
+        eprintln!(
+            "settings: {} window=0x{:x} pack={}",
+            if open { "open" } else { "closed" },
+            self.settings_win,
+            self.ui.pack
+        );
+        self.dirty = true;
+    }
+
+    /// A click inside the panel.
+    fn panel_click(&mut self, x: i32, y: i32) {
+        match self.settings.hit(x, y) {
+            settings::SAct::Pick(p) => {
+                if !self.ui.set_pack(p) {
+                    return;
+                }
+                match write_pack_conf(p) {
+                    Ok(()) => eprintln!("icons: pack={p} (saved)"),
+                    Err(e) => eprintln!("icons: pack={p} (not saved: {e})"),
+                }
+                // the rails re-cut immediately, and the panel's tick + preview
+                // follow the selection
+                self.dirty = true;
+                self.settings_dirty = true;
+            }
+            settings::SAct::Done => self.panel_set_open(false),
+            settings::SAct::None => {}
+        }
+    }
+
     fn set_tray(&mut self, open: bool) {
         self.ui.tray_open = open;
         // the layout just changed under the pointer: take the tip down and make
@@ -430,6 +574,10 @@ impl App {
                 self.ui.status = format!("sharing row {i}");
                 self.dirty = true;
             }
+            Action::Settings => {
+                let open = !self.settings.open;
+                self.panel_set_open(open);
+            }
             Action::DragStart => {}
             other => {
                 // device verbs: never on this thread
@@ -482,6 +630,9 @@ impl App {
             if self.dirty {
                 self.redraw();
             }
+            if self.settings_dirty {
+                self.paint_settings();
+            }
             // cheap geometry watch: catches the compositor moving us, and is a
             // socket read, not a fork
             if last_geo.elapsed().as_millis() > 3000 {
@@ -531,11 +682,22 @@ impl App {
             }
         }
         match ev {
-            Event::Expose(_) => self.dirty = true,
+            Event::Expose(e) => {
+                // both of our toplevels raise Expose; route it by window
+                if e.window == self.settings_win {
+                    self.settings_dirty = true;
+                } else {
+                    self.dirty = true;
+                }
+            }
             Event::ConfigureNotify(c) => {
                 // our own window only: the video child and the tooltip window
                 // are children of ours, and their reconfiguration mirrors back
-                // to us as events carrying *their* position
+                // to us as events carrying *their* position. The panel places
+                // itself and never resizes, so it is not tracked.
+                if c.window == self.settings_win {
+                    return;
+                }
                 if c.window != self.win {
                     return;
                 }
@@ -545,6 +707,13 @@ impl App {
                 self.dirty = true;
             }
             Event::MotionNotify(m) => {
+                // the panel is its own window: its coordinates are its own
+                if m.event == self.settings_win {
+                    if self.settings.hover_at(m.event_x as i32, m.event_y as i32) {
+                        self.settings_dirty = true;
+                    }
+                    return;
+                }
                 let a = self.ui.hit(
                     &self.layout(),
                     m.event_x as i32,
@@ -563,6 +732,10 @@ impl App {
                 }
             }
             Event::ButtonPress(b) => {
+                if b.event == self.settings_win {
+                    self.panel_click(b.event_x as i32, b.event_y as i32);
+                    return;
+                }
                 let l = self.layout();
                 let a = self.ui.hit(&l, b.event_x as i32, b.event_y as i32, self.q.items.len());
                 // the click is the answer: drop the tooltip until the pointer
@@ -581,6 +754,13 @@ impl App {
             }
             Event::ButtonRelease(_) => self.drag = None,
             Event::LeaveNotify(lv) => {
+                if lv.event == self.settings_win {
+                    // leaving the panel un-highlights the row under the pointer
+                    if self.settings.hover_at(-1, -1) {
+                        self.settings_dirty = true;
+                    }
+                    return;
+                }
                 // Leaving for one of our own children (the video, or the tooltip
                 // overlay itself) must not drop the hover, or a tip whose corner
                 // reaches the pointer would hide and reappear forever.
