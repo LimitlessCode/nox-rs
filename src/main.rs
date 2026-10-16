@@ -166,6 +166,14 @@ struct App {
     /// the pop-out settings panel: a SECOND managed toplevel, created once and
     /// mapped only while `settings.open`. Its own framebuffer pass draws it.
     settings_win: Window,
+    /// where the panel goes when it is mapped: re-asserted on every map, for
+    /// the same reason the chrome re-asserts its own geometry.
+    settings_rect: Rect,
+    /// the geometry the chrome wants, and how long it may still insist on it
+    /// (see the settle block in the ConfigureNotify arm).
+    target: Rect,
+    settle_until: std::time::Instant,
+    settle_tries: u8,
     settings: settings::Settings,
     settings_mapped: bool,
     settings_dirty: bool,
@@ -203,6 +211,13 @@ impl App {
         let y0 = (top + ((mon_h - top) - base_h).max(0) / 2).max(top);
         x.move_resize(win, Rect::new(x0, y0, base_w, base_h));
         x.map(win);
+        // Re-assert the position once the window is mapped. Hyprland is free to
+        // auto-place a floating window at map time (it dodges whatever is
+        // already on the workspace - an old scrcpy window still in its way is
+        // enough), and it then ignores the geometry the window was created
+        // with. A configure request on an ALREADY MAPPED window wins, and this
+        // is what keeps the chrome in the same place after every launch.
+        x.move_resize(win, Rect::new(x0, y0, base_w, base_h));
 
         // The panel gets its own toplevel: the reparented video is an X child
         // and always stacks above its parent's pixels, so a panel drawn into
@@ -213,7 +228,8 @@ impl App {
             x.new_window(&settings_title, "pixel-nox-settings", sw as u16, sh as u16)?;
         let sx = (mon_w - sw - 24).max(0);
         let sy = (top + 24).max(top);
-        x.move_resize(settings_win, Rect::new(sx, sy, sw, sh));
+        let settings_rect = Rect::new(sx, sy, sw, sh);
+        x.move_resize(settings_win, settings_rect);
 
         let fonts = Fonts::load(
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -253,6 +269,7 @@ impl App {
         settings.open = settings_open;
         if settings_open {
             x.map(settings_win);
+            x.move_resize(settings_win, settings_rect);
         }
         Ok(App {
             x,
@@ -276,6 +293,10 @@ impl App {
             tip_win,
             tip_mapped: false,
             settings_win,
+            settings_rect,
+            target: Rect::new(x0, y0, base_w, base_h),
+            settle_until: std::time::Instant::now() + std::time::Duration::from_millis(2500),
+            settle_tries: 0,
             settings,
             settings_mapped: settings_open,
             settings_dirty: true,
@@ -478,6 +499,7 @@ impl App {
         self.settings.hover = None;
         if open {
             self.x.map(self.settings_win);
+            self.x.move_resize(self.settings_win, self.settings_rect);
             self.settings_mapped = true;
             self.settings_dirty = true;
         } else {
@@ -704,6 +726,24 @@ impl App {
                 self.geo = Rect::new(c.x as i32, c.y as i32, c.width as i32, c.height as i32);
                 self.x0 = c.x as i32;
                 self.y0 = c.y as i32;
+                // Settle: Hyprland may auto-place a floating window when it is
+                // mapped and then ignore the geometry it was created with - it
+                // dodges whatever is on the workspace at that moment, and a
+                // scrcpy window that is still dying is enough to push us
+                // aside. For the first couple of seconds we push the target
+                // back; after that the window is the user's to move.
+                if std::time::Instant::now() < self.settle_until && self.settle_tries < 8 {
+                    let want = self.target;
+                    if (c.x as i32, c.y as i32, c.width as i32, c.height as i32)
+                        != (want.x, want.y, want.w, want.h)
+                    {
+                        self.settle_tries += 1;
+                        self.x0 = want.x;
+                        self.y0 = want.y;
+                        self.geo = want;
+                        self.x.move_resize(self.win, want);
+                    }
+                }
                 self.dirty = true;
             }
             Event::MotionNotify(m) => {
