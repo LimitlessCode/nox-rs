@@ -8,6 +8,7 @@
 //!   * window width  = PAD + STRIP + GAP + VW + GAP + STRIP + PAD
 //!   * tray open     = that, plus TRAY_GAP + tray_w on the right
 //!   * VH            = base_h - 2*PAD
+use crate::icons;
 use crate::render::{Fonts, Painter};
 use crate::types::{Action, Item, ItemState, Rect};
 use fontdue::Font;
@@ -55,7 +56,7 @@ pub const RIGHT: [Action; 10] = [
     Action::PickFiles,
     Action::ArmIg,
     Action::ClearDone,
-    Action::None,
+    Action::Settings,
     Action::None,
     Action::DragStart,
     Action::Quit,
@@ -63,7 +64,7 @@ pub const RIGHT: [Action; 10] = [
 
 /// Every action `glyph()` has a mark for. The glyph-coverage checks (unit test
 /// and ui-shot) walk this list so a bad codepoint can never slip through.
-pub const GLYPH_ACTIONS: [Action; 17] = [
+pub const GLYPH_ACTIONS: [Action; 18] = [
     Action::Power,
     Action::VolUp,
     Action::VolDown,
@@ -79,6 +80,7 @@ pub const GLYPH_ACTIONS: [Action; 17] = [
     Action::PickFiles,
     Action::ArmIg,
     Action::ClearDone,
+    Action::Settings,
     Action::DragStart,
     Action::Quit,
 ];
@@ -202,6 +204,8 @@ pub struct Ui {
     pub status: String,
     pub user: String,
     pub mirrors: bool,
+    /// active icon pack id (`icons::packs()`); unknown ids never land here
+    pub pack: String,
     /// when the current hover began; `None` while nothing is hovered
     pub hover_since: Option<Instant>,
     /// the tooltip for the current hover has already been put on screen
@@ -221,6 +225,7 @@ impl Default for Ui {
             status: String::new(),
             user: "?".into(),
             mirrors: true,
+            pack: icons::default_pack().to_string(),
             hover_since: None,
             tip_shown: false,
             tip_rect: None,
@@ -230,7 +235,22 @@ impl Default for Ui {
 
 impl Ui {
     pub fn new() -> Self {
-        Ui::default()
+        let mut ui = Ui::default();
+        // `NOX_ICONS` may name a pack; an unknown id leaves the default in place
+        if let Ok(v) = std::env::var("NOX_ICONS") {
+            ui.set_pack(&v);
+        }
+        ui
+    }
+
+    /// Select the icon pack. Returns false and leaves the current pack alone
+    /// when `p` is not a registered pack id.
+    pub fn set_pack(&mut self, p: &str) -> bool {
+        if !icons::has_pack(p) {
+            return false;
+        }
+        self.pack = p.to_string();
+        true
     }
 
     /// Window size for the current UI state (tray state changes the width).
@@ -390,6 +410,7 @@ pub fn glyph(a: Action) -> &'static str {
         Action::PickFiles => "+",
         Action::ArmIg => "@",
         Action::ClearDone => "✕",
+        Action::Settings => "\u{2699}",
         Action::DragStart => "≡",
         Action::Quit => "Q",
         _ => "·",
@@ -599,41 +620,63 @@ pub(crate) fn draw_impl(
         if a == Action::Power && ui.mirrors {
             p.round_rect(Rect::new(r.x + 3, r.y + 3, 6, 6), OK, 2);
         }
-        let g = glyph(a);
-        let gw = f.text_w(g, 16, false);
-        text_top(
-            p,
-            f,
-            r.x + (r.w - gw) / 2,
-            r.y + (r.h - asc16) / 2,
-            g,
-            16,
-            false,
-            if hot { FG } else { DIM },
-        );
+        let col = if hot { FG } else { DIM };
+        if let Some(m) = icons::for_action(a, &ui.pack, icons::RAIL_PX) {
+            p.blit_alpha(
+                &m,
+                r.x + (r.w - m.w as i32) / 2,
+                r.y + (r.h - m.h as i32) / 2,
+                col,
+                255,
+            );
+        } else {
+            let g = glyph(a);
+            let gw = f.text_w(g, 16, false);
+            text_top(
+                p,
+                f,
+                r.x + (r.w - gw) / 2,
+                r.y + (r.h - asc16) / 2,
+                g,
+                16,
+                false,
+                col,
+            );
+        }
     }
     for (i, r) in l.right.iter().enumerate() {
         let a = RIGHT[i];
         let hot = a != Action::None && ui.hover == Some(a);
         p.round_rect(*r, if hot { HOVER } else { BTNBG }, 8);
-        let g = glyph(a);
         let col = match a {
             Action::Quit => WARN,
             Action::Mirror if ui.mirrors => OK,
             Action::ArmIg if ui.arm_ig => OK,
             _ => DIM,
         };
-        let gw = f.text_w(g, 16, false);
-        text_top(
-            p,
-            f,
-            r.x + (r.w - gw) / 2,
-            r.y + (r.h - asc16) / 2,
-            g,
-            16,
-            false,
-            if hot { FG } else { col },
-        );
+        let col = if hot { FG } else { col };
+        if let Some(m) = icons::for_action(a, &ui.pack, icons::RAIL_PX) {
+            p.blit_alpha(
+                &m,
+                r.x + (r.w - m.w as i32) / 2,
+                r.y + (r.h - m.h as i32) / 2,
+                col,
+                255,
+            );
+        } else {
+            let g = glyph(a);
+            let gw = f.text_w(g, 16, false);
+            text_top(
+                p,
+                f,
+                r.x + (r.w - gw) / 2,
+                r.y + (r.h - asc16) / 2,
+                g,
+                16,
+                false,
+                col,
+            );
+        }
     }
     // user badge at the foot of the left rail
     let uw = f.text_w(&ui.user, 11, false);
@@ -667,29 +710,35 @@ pub(crate) fn draw_impl(
                 ACC
             };
             p.round_rect(*r, bgc, 4);
-            let label = match a {
-                Action::PickFiles => "+ files",
-                Action::ArmIg => {
-                    if ui.arm_ig {
-                        "IG armed"
-                    } else {
-                        "IG on drop"
+            // The chips stay TEXT, not icons: at 58/75/48 px wide there is no
+            // room for an icon plus a label, and "IG on drop"/"IG armed" is a
+            // state the icon cannot carry. The rails and the rows are where the
+            // pack icons belong.
+            {
+                let label = match a {
+                    Action::PickFiles => "+ files",
+                    Action::ArmIg => {
+                        if ui.arm_ig {
+                            "IG armed"
+                        } else {
+                            "IG on drop"
+                        }
                     }
-                }
-                Action::ClearDone => "clear",
-                _ => "?",
-            };
-            let lw = f.text_w(label, 10, false);
-            text_top(
-                p,
-                f,
-                r.x + (r.w - lw) / 2,
-                r.y + (r.h - ascent(&f.regular, 10)) / 2,
-                label,
-                10,
-                false,
-                WHITE,
-            );
+                    Action::ClearDone => "clear",
+                    _ => "?",
+                };
+                let lw = f.text_w(label, 10, false);
+                text_top(
+                    p,
+                    f,
+                    r.x + (r.w - lw) / 2,
+                    r.y + (r.h - ascent(&f.regular, 10)) / 2,
+                    label,
+                    10,
+                    false,
+                    WHITE,
+                );
+            }
         }
 
         for (i, (row, share, rm)) in l.rows.iter().enumerate() {
@@ -734,18 +783,29 @@ pub(crate) fn draw_impl(
             // remove target
             let rhot = ui.hover == Some(Action::RemoveRow(i));
             p.round_rect(*rm, if rhot { HOVER } else { BG2 }, 3);
-            let xl = glyph(Action::ClearDone);
-            let xw = f.text_w(xl, 10, false);
-            text_top(
-                p,
-                f,
-                rm.x + (rm.w - xw) / 2,
-                rm.y + (rm.h - ascent(&f.regular, 10)) / 2,
-                xl,
-                10,
-                false,
-                if rhot { FG } else { WARN },
-            );
+            let col = if rhot { FG } else { WARN };
+            if let Some(m) = icons::for_action(Action::ClearDone, &ui.pack, icons::ROW_PX) {
+                p.blit_alpha(
+                    &m,
+                    rm.x + (rm.w - m.w as i32) / 2,
+                    rm.y + (rm.h - m.h as i32) / 2,
+                    col,
+                    255,
+                );
+            } else {
+                let xl = glyph(Action::ClearDone);
+                let xw = f.text_w(xl, 10, false);
+                text_top(
+                    p,
+                    f,
+                    rm.x + (rm.w - xw) / 2,
+                    rm.y + (rm.h - ascent(&f.regular, 10)) / 2,
+                    xl,
+                    10,
+                    false,
+                    col,
+                );
+            }
         }
 
         if items.is_empty() {
@@ -1037,5 +1097,58 @@ mod tests {
         assert!(!ui.tip_pending(t3 + ms(TIP_DWELL_MS)));
         assert!(ui.take_tooltip(&l, t3 + ms(TIP_DWELL_MS + 10), &mut f).is_none());
         assert!(ui.tip_pending(t3 + ms(2 * TIP_DWELL_MS + 10)));
+    }
+
+    /// (g) two packs are genuinely different art: the same rails must paint
+    /// differently, which fails if the painter ignores `Ui::pack`.
+    #[test]
+    fn switching_packs_changes_the_rail_pixels() {
+        let mut f = fonts();
+        let l = build(base_w(), BASE_H, false, TRAY_W, 0);
+        let shot = |f: &mut Fonts, pack: &str| -> Vec<u32> {
+            let mut ui = Ui::new();
+            assert!(ui.set_pack(pack), "pack {pack} must be known");
+            let mut pix = vec![0u32; (l.window.w * l.window.h) as usize];
+            let mut p = Painter::new(&mut pix, l.window.w, l.window.h);
+            ui.draw(&mut p, f, &l, &[], false);
+            pix
+        };
+        let lucide = shot(&mut f, "lucide");
+        let feather = shot(&mut f, "feather");
+        assert_ne!(
+            lucide, feather,
+            "the pack field is ignored: lucide and feather painted identical rails"
+        );
+    }
+
+    /// (h) `set_pack` accepts a known id and refuses an unknown one without
+    /// touching the current pack.
+    #[test]
+    fn set_pack_refuses_an_unknown_id() {
+        let mut ui = Ui::new();
+        let before = ui.pack.clone();
+        assert!(!ui.set_pack("no-such-pack"), "unknown id must be refused");
+        assert_eq!(ui.pack, before, "a refused id must not change the pack");
+        assert!(ui.set_pack("phosphor"));
+        assert_eq!(ui.pack, "phosphor");
+    }
+
+    /// (i) Settings is a real button: in RIGHT at the first spacer, in
+    /// GLYPH_ACTIONS between ClearDone and DragStart, with a glyph and tooltip.
+    #[test]
+    fn settings_button_is_wired_in() {
+        assert_eq!(RIGHT.len(), 10);
+        assert_eq!(RIGHT[6], Action::Settings, "Settings takes the first spacer");
+        assert!(RIGHT.contains(&Action::Settings));
+        assert_eq!(GLYPH_ACTIONS.len(), 18);
+        assert!(GLYPH_ACTIONS.contains(&Action::Settings));
+        let pos = |a: Action| GLYPH_ACTIONS.iter().position(|x| *x == a).unwrap();
+        assert!(pos(Action::ClearDone) < pos(Action::Settings));
+        assert!(pos(Action::Settings) < pos(Action::DragStart));
+        assert_eq!(glyph(Action::Settings), "\u{2699}");
+        assert!(
+            hover_label(Action::Settings, &Ui::new()).is_some(),
+            "Settings must have a tooltip"
+        );
     }
 }

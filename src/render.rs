@@ -3,6 +3,7 @@
 //!
 //! FROZEN: w3 (ui.rs) may ADD `impl Painter` methods, but must not change the
 //! existing signatures. Colour values are 0x00RRGGBB (bytes B,G,R,X in memory).
+use crate::icons::Mask;
 use crate::types::Rect;
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
@@ -145,6 +146,36 @@ impl<'a> Painter<'a> {
         for y in r.y.max(0)..r.bottom().min(self.h) {
             for x in r.x.max(0)..r.right().min(self.w) {
                 self.blendpx(x, y, c, a);
+            }
+        }
+    }
+
+    /// Blend an icon mask over the framebuffer at top-left `(x, y)`.
+    ///
+    /// The effective coverage is `m.alpha * a / 255`, and the blend uses
+    /// `blendpx` -- the exact same per-pixel arithmetic as the glyph blend in
+    /// `text_opt` -- so icons and text antialias identically. The loop is
+    /// clamped to the painter bounds and `blendpx` re-checks every pixel, so a
+    /// mask half off-screen is clipped, never a panic. A zero mask byte or a
+    /// zero `a` is a no-op.
+    pub fn blit_alpha(&mut self, m: &Mask, x: i32, y: i32, tint: u32, a: u8) {
+        if a == 0 || m.w == 0 || m.h == 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + m.w as i32).min(self.w);
+        let y1 = (y + m.h as i32).min(self.h);
+        let stride = m.w as usize;
+        for py in y0..y1 {
+            let row = (py - y) as usize * stride;
+            for px in x0..x1 {
+                let cov = m.alpha[row + (px - x) as usize];
+                if cov == 0 {
+                    continue;
+                }
+                let blend = ((cov as u32 * a as u32) / 255) as u8;
+                self.blendpx(px, py, tint, blend);
             }
         }
     }
@@ -305,5 +336,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A solid mask blits to exactly `mix(base, tint, a)` per pixel, `a` scales
+    /// the coverage, a zero mask is a no-op, and an off-screen mask clips
+    /// instead of panicking.
+    #[test]
+    fn blit_alpha_matches_mix_and_clips() {
+        let (w, h) = (12i32, 10i32);
+        let base = rgb(0x10, 0x20, 0x30);
+        let tint = rgb(0xaa, 0xbb, 0xcc);
+        let solid: &'static [u8] = Box::leak(vec![255u8; 9].into_boxed_slice());
+        let zero: &'static [u8] = Box::leak(vec![0u8; 9].into_boxed_slice());
+        let m = Mask { w: 3, h: 3, alpha: solid };
+        let z = Mask { w: 3, h: 3, alpha: zero };
+
+        let mut pix = vec![base; (w * h) as usize];
+        {
+            let mut p = Painter::new(&mut pix, w, h);
+            p.blit_alpha(&m, 2, 3, tint, 255);
+        }
+        for yy in 0..3 {
+            for xx in 0..3 {
+                let i = ((3 + yy) * w + 2 + xx) as usize;
+                assert_eq!(pix[i], mix(base, tint, 255), "solid pixel {xx},{yy}");
+            }
+        }
+        assert_eq!(pix[0], base, "outside the mask must be untouched");
+        assert_eq!(pix[0], base);
+
+        // `a` scales the coverage with the same `/255` as the glyph blend.
+        let mut pix2 = vec![base; (w * h) as usize];
+        {
+            let mut p = Painter::new(&mut pix2, w, h);
+            p.blit_alpha(&m, 0, 0, tint, 128);
+        }
+        assert_eq!(pix2[0], mix(base, tint, 128));
+
+        // a fully transparent mask, or a zero multiplier, changes nothing
+        let mut pix3 = vec![base; (w * h) as usize];
+        {
+            let mut p = Painter::new(&mut pix3, w, h);
+            p.blit_alpha(&z, 4, 4, tint, 255);
+            p.blit_alpha(&m, 4, 4, tint, 0);
+        }
+        assert!(pix3.iter().all(|c| *c == base), "zero mask/a must be a no-op");
+
+        // the framebuffer edge clips instead of panicking
+        let mut pix4 = vec![base; (w * h) as usize];
+        {
+            let mut p = Painter::new(&mut pix4, w, h);
+            p.blit_alpha(&m, -2, -2, tint, 255);
+            p.blit_alpha(&m, w - 1, h - 1, tint, 255);
+            p.blit_alpha(&m, w + 50, h + 50, tint, 255);
+        }
+        // the visible 1x1 of the top-left blit is blended, the rest clipped
+        assert_eq!(pix4[0], mix(base, tint, 255));
+        assert_eq!(pix4[(h - 1) as usize * w as usize + (w - 1) as usize], mix(base, tint, 255));
     }
 }

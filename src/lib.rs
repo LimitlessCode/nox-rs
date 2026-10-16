@@ -3,6 +3,7 @@
 pub mod dnd;
 pub mod embed;
 pub mod hypr;
+pub mod icons;
 pub mod icons_gen;
 pub mod queue;
 pub mod render;
