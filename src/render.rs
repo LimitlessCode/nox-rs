@@ -1,0 +1,264 @@
+//! Software painter: the chrome is drawn into the shared framebuffer with
+//! plain integer fills plus fontdue-rasterised glyphs. No GL, no toolkit.
+//!
+//! FROZEN: w3 (ui.rs) may ADD `impl Painter` methods, but must not change the
+//! existing signatures. Colour values are 0x00RRGGBB (bytes B,G,R,X in memory).
+use crate::types::Rect;
+use fontdue::{Font, FontSettings};
+use std::collections::HashMap;
+
+pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+pub fn mix(a: u32, b: u32, t: u8) -> u32 {
+    let t = t as u32;
+    let f = |sh: u32| {
+        let x = (a >> sh) & 0xff;
+        let y = (b >> sh) & 0xff;
+        ((x * (255 - t) + y * t) / 255) & 0xff
+    };
+    (f(16) << 16) | (f(8) << 8) | f(0)
+}
+
+pub struct Fonts {
+    pub regular: Font,
+    pub bold: Font,
+    cache: HashMap<(bool, u32, u8), (fontdue::Metrics, Vec<u8>)>,
+}
+
+impl Fonts {
+    pub fn load(regular: &str, bold: &str) -> Result<Fonts, String> {
+        let rd = std::fs::read(regular).map_err(|e| format!("{regular}: {e}"))?;
+        let bd = std::fs::read(bold).unwrap_or_else(|_| rd.clone());
+        Ok(Fonts {
+            regular: Font::from_bytes(rd, FontSettings::default())
+                .map_err(|e| format!("font: {e}"))?,
+            bold: Font::from_bytes(bd, FontSettings::default())
+                .map_err(|e| format!("font: {e}"))?,
+            cache: HashMap::new(),
+        })
+    }
+
+    fn glyph(&mut self, ch: char, px: u8, bold: bool) -> &(fontdue::Metrics, Vec<u8>) {
+        let key = (bold, ch as u32, px);
+        if !self.cache.contains_key(&key) {
+            let f = if bold { &self.bold } else { &self.regular };
+            let g = f.rasterize(ch, px as f32);
+            self.cache.insert(key, g);
+        }
+        self.cache.get(&key).unwrap()
+    }
+
+    pub fn text_w(&mut self, s: &str, px: u8, bold: bool) -> i32 {
+        let mut w = 0f32;
+        let mut prev = ' ';
+        for ch in s.chars() {
+            let adv = if ch == '\t' {
+                self.glyph(' ', px, bold).0.advance_width * 4.0
+            } else {
+                let m = self.glyph(ch, px, bold).0;
+                m.advance_width
+            };
+            let _ = prev;
+            w += adv;
+            prev = ch;
+        }
+        w.round() as i32
+    }
+
+    pub fn line_h(px: u8) -> i32 {
+        (px as i32 * 5) / 4
+    }
+}
+
+pub struct Painter<'a> {
+    pub pix: &'a mut [u32],
+    pub w: i32,
+    pub h: i32,
+}
+
+impl<'a> Painter<'a> {
+    pub fn new(pix: &'a mut [u32], w: i32, h: i32) -> Self {
+        Painter { pix, w, h }
+    }
+
+    #[inline]
+    fn put(&mut self, x: i32, y: i32, c: u32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let i = (y * self.w + x) as usize;
+        if i < self.pix.len() {
+            self.pix[i] = c;
+        }
+    }
+
+    #[inline]
+    fn get(&self, x: i32, y: i32) -> u32 {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return 0;
+        }
+        let i = (y * self.w + x) as usize;
+        *self.pix.get(i).unwrap_or(&0)
+    }
+
+    /// Alpha-blend a colour over what is already there.
+    #[inline]
+    fn blendpx(&mut self, x: i32, y: i32, c: u32, a: u8) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let d = self.get(x, y);
+        let t = a as u32;
+        let ch = |sh: u32| {
+            let dv = (d >> sh) & 0xff;
+            let sv = (c >> sh) & 0xff;
+            ((dv * (255 - t) + sv * t) / 255) & 0xff
+        };
+        self.put(x, y, (ch(16) << 16) | (ch(8) << 8) | ch(0));
+    }
+
+    pub fn clear(&mut self, c: u32) {
+        for p in self.pix.iter_mut() {
+            *p = c;
+        }
+    }
+
+    pub fn fill(&mut self, r: Rect, c: u32) {
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let x1 = r.right().min(self.w);
+        let y1 = r.bottom().min(self.h);
+        for y in y0..y1 {
+            let base = (y * self.w) as usize;
+            for x in x0..x1 {
+                let i = base + x as usize;
+                if i < self.pix.len() {
+                    self.pix[i] = c;
+                }
+            }
+        }
+    }
+
+    pub fn fill_a(&mut self, r: Rect, c: u32, a: u8) {
+        for y in r.y.max(0)..r.bottom().min(self.h) {
+            for x in r.x.max(0)..r.right().min(self.w) {
+                self.blendpx(x, y, c, a);
+            }
+        }
+    }
+
+    /// Filled rect with rounded corners (radius in pixels).
+    pub fn round_rect(&mut self, r: Rect, c: u32, rad: i32) {
+        let rad = rad.max(0).min(r.w / 2).min(r.h / 2);
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                if rad > 0 {
+                    let (dx, dy) = if x < r.x + rad {
+                        (r.x + rad - x, 0)
+                    } else if x >= r.right() - rad {
+                        (x - (r.right() - rad - 1), 0)
+                    } else {
+                        (0, 0)
+                    };
+                    let dy = if y < r.y + rad {
+                        (r.y + rad - y).max(dy)
+                    } else if y >= r.bottom() - rad {
+                        (y - (r.bottom() - rad - 1)).max(dy)
+                    } else {
+                        dy
+                    };
+                    let dx = if dy > 0 { dx.max(0) } else { dx };
+                    if dy > 0 && dx > 0 {
+                        let rr = rad * rad;
+                        if dx * dx + dy * dy > rr {
+                            continue;
+                        }
+                    }
+                }
+                self.put(x, y, c);
+            }
+        }
+    }
+
+    pub fn border(&mut self, r: Rect, c: u32, t: i32) {
+        self.fill(Rect::new(r.x, r.y, r.w, t), c);
+        self.fill(Rect::new(r.x, r.bottom() - t, r.w, t), c);
+        self.fill(Rect::new(r.x, r.y, t, r.h), c);
+        self.fill(Rect::new(r.right() - t, r.y, t, r.h), c);
+    }
+
+    /// Draw text with a baseline at (x, baseline). Returns the advance width.
+    pub fn text(&mut self, f: &mut Fonts, x: i32, baseline: i32, s: &str, px: u8, c: u32) -> i32 {
+        self.text_opt(f, x, baseline, s, px, c, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_opt(
+        &mut self,
+        f: &mut Fonts,
+        x0: i32,
+        baseline: i32,
+        s: &str,
+        px: u8,
+        c: u32,
+        bold: bool,
+        clip_right: bool,
+    ) -> i32 {
+        let mut pen = x0;
+        for ch in s.chars() {
+            let (m, bmp) = {
+                let g = f.glyph(ch, px, bold);
+                (g.0, g.1.clone())
+            };
+            if m.width > 0 && m.height > 0 {
+                let top = baseline + m.ymin + m.height as i32;
+                for row in 0..m.height {
+                    for col in 0..m.width {
+                        let cov = bmp[row * m.width + col];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let gx = pen + m.xmin + col as i32;
+                        if clip_right && gx >= x0 + 4096 {
+                            continue;
+                        }
+                        self.blendpx(gx, top + row as i32, c, cov);
+                    }
+                }
+            }
+            pen += m.advance_width.round() as i32;
+        }
+        pen - x0
+    }
+
+    /// Text truncated to fit `max_w`, with an ellipsis.
+    pub fn text_fit(
+        &mut self,
+        f: &mut Fonts,
+        x: i32,
+        baseline: i32,
+        s: &str,
+        px: u8,
+        c: u32,
+        max_w: i32,
+    ) {
+        if f.text_w(s, px, false) <= max_w {
+            self.text(f, x, baseline, s, px, c);
+            return;
+        }
+        let ell = f.text_w("…", px, false);
+        let mut acc = String::new();
+        for ch in s.chars() {
+            let mut trial = acc.clone();
+            trial.push(ch);
+            if f.text_w(&trial, px, false) + ell > max_w {
+                break;
+            }
+            acc = trial;
+        }
+        acc.push('…');
+        self.text(f, x, baseline, &acc, px, c);
+    }
+}

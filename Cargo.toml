@@ -1,0 +1,28 @@
+[package]
+name = "nox-rs"
+version = "0.1.0"
+edition = "2021"
+description = "pixel-nox in Rust: Hyprland-managed X11 chrome around an embedded scrcpy mirror"
+
+[dependencies]
+x11rb = { version = "0.14", features = ["shm"] }
+serde_json = "1"
+libc = "0.2"
+fontdue = "0.9"
+
+[[bin]]
+name = "nox-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "xfer-selftest"
+path = "src/bin/xfer-selftest.rs"
+
+[[bin]]
+name = "ui-shot"
+path = "src/bin/ui-shot.rs"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
