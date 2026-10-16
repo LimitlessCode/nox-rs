@@ -1,0 +1,17 @@
+# Icon pack registry -- the single source of truth for the vendoring script
+# (tools/fetch-icons.sh) and the atlas generator (tools/icons-gen.py).
+#
+# pack	label	license	url_template	weight	scale	license_url
+#
+#   weight  multiplies every stroke-width in the SVG (1.0 = as drawn). The
+#           packs draw at different weights: lucide/feather are 2px on a 24
+#           grid, phosphor is 16 on a 256 grid (=1.5 on 24), so phosphor is
+#           nudged up to look like the others at rail size.
+#   scale   shrinks the artwork inside its box (optically evens out a filled
+#           pack against line art, which reads lighter at the same size).
+#
+# url_template carries {file}; one fetch per pack+file in manifest.tsv.
+lucide	Lucide	ISC	https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/{file}.svg	1.0	1.00	https://raw.githubusercontent.com/lucide-icons/lucide/main/LICENSE
+feather	Feather	MIT	https://raw.githubusercontent.com/feathericons/feather/main/icons/{file}.svg	1.0	1.00	https://raw.githubusercontent.com/feathericons/feather/main/LICENSE
+material	Material	Apache-2.0	https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined/{file}/default/24px.svg	1.0	0.94	https://raw.githubusercontent.com/google/material-design-icons/master/LICENSE
+phosphor	Phosphor	MIT	https://raw.githubusercontent.com/phosphor-icons/core/main/raw/regular/{file}.svg	1.3	1.00	https://raw.githubusercontent.com/phosphor-icons/core/main/LICENSE

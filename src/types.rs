@@ -85,6 +85,8 @@ pub enum Action {
     PickFiles,
     ArmIg,
     ClearDone,
+    /// open/close the pop-out settings panel (icon pack picker)
+    Settings,
     /// start dragging the window itself
     DragStart,
     ShareRow(usize),

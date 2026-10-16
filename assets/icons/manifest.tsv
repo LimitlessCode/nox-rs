@@ -1,0 +1,89 @@
+# canonical	pack	file
+#
+# One row per (action icon, pack, upstream file name). `canonical` is the name
+# the Rust code asks for (src/icons.rs maps Action -> canonical via icon_name),
+# `file` is whatever that pack calls the same picture -- the packs disagree on
+# names (lucide renamed home->house, feather has no keyboard, ...), which is
+# exactly why this table exists. Every pack must cover every canonical name:
+# the coverage test in src/icons.rs walks this list through the real lookup and
+# fails if a pack is missing one.
+#
+# Notes on the choices:
+#   * vol-up/down/mute are one family per pack so they read as a group.
+#   * screen-off is a moon everywhere (sleep), keeping `power` for the phone's
+#     power button.
+#   * arm-ig is a share mark, not a brand mark: lucide and phosphor have no
+#     instagram glyph any more, and a pack-by-pack brand/non-brand split would
+#     flicker when the human switches packs. The tray chip already says "IG".
+power	lucide	power
+vol-up	lucide	volume-2
+vol-down	lucide	volume-1
+vol-mute	lucide	volume-x
+home	lucide	house
+back	lucide	arrow-left
+recents	lucide	layout-grid
+type-input	lucide	keyboard
+rotate	lucide	rotate-cw
+screen-off	lucide	moon
+mirror	lucide	monitor-smartphone
+transfers	lucide	arrow-down-up
+pick-files	lucide	folder-open
+arm-ig	lucide	share-2
+clear-done	lucide	eraser
+settings	lucide	settings
+drag	lucide	move
+quit	lucide	x
+power	feather	power
+vol-up	feather	volume-2
+vol-down	feather	volume-1
+vol-mute	feather	volume-x
+home	feather	home
+back	feather	arrow-left
+recents	feather	grid
+type-input	feather	type
+rotate	feather	rotate-cw
+screen-off	feather	moon
+mirror	feather	monitor
+transfers	feather	repeat
+pick-files	feather	folder
+arm-ig	feather	share-2
+clear-done	feather	trash-2
+settings	feather	settings
+drag	feather	move
+quit	feather	x
+power	material	power_settings_new
+vol-up	material	volume_up
+vol-down	material	volume_down
+vol-mute	material	volume_off
+home	material	home
+back	material	arrow_back
+recents	material	grid_view
+type-input	material	keyboard
+rotate	material	screen_rotation
+screen-off	material	bedtime
+mirror	material	devices
+transfers	material	swap_vert
+pick-files	material	folder_open
+arm-ig	material	share
+clear-done	material	delete_sweep
+settings	material	settings
+drag	material	open_with
+quit	material	close
+power	phosphor	power
+vol-up	phosphor	speaker-high
+vol-down	phosphor	speaker-low
+vol-mute	phosphor	speaker-slash
+home	phosphor	house
+back	phosphor	arrow-left
+recents	phosphor	squares-four
+type-input	phosphor	keyboard
+rotate	phosphor	arrow-clockwise
+screen-off	phosphor	moon
+mirror	phosphor	devices
+transfers	phosphor	arrows-down-up
+pick-files	phosphor	folder-open
+arm-ig	phosphor	share-network
+clear-done	phosphor	eraser
+settings	phosphor	gear
+drag	phosphor	arrows-out-cardinal
+quit	phosphor	x

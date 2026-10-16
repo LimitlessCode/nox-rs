@@ -95,14 +95,26 @@ fn command(cmd: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).to_string())
 }
 
-/// One-shot: ask Hyprland to float our window and skip blurring it. This
-/// Hyprland runs a Lua config where `keyword` is refused
-/// ("keyword can't work with non-legacy parsers. Use eval."), so both rules
-/// go out as a single `eval hl.config({...})` over the IPC socket. Never fatal.
-pub fn apply_float_rules(title: &str) -> Option<&'static str> {
-    let float_r = format!("float,title:^({title})$");
-    let blur_r = format!("noblur,title:^({title})$");
-    let code = format!("hl.config({{ windowrulev2 = {{ \"{float_r}\", \"{blur_r}\" }} }})");
+/// One-shot: ask Hyprland to float the given windows (by title) and skip
+/// blurring them. This Hyprland runs a Lua config where `keyword` is refused
+/// ("keyword can't work with non-legacy parsers. Use eval."), so every rule
+/// goes out as a single `eval hl.config({...})` over the IPC socket.
+///
+/// `windowrulev2` is REPLACED wholesale by that assignment, so all titles must
+/// be sent together: calling this twice with one title each would silently drop
+/// the first window's rule. Never fatal.
+pub fn apply_rules(titles: &[&str]) -> Option<&'static str> {
+    let mut rules: Vec<String> = Vec::new();
+    for t in titles {
+        rules.push(format!("float,title:^({t})$"));
+        rules.push(format!("noblur,title:^({t})$"));
+    }
+    let list = rules
+        .iter()
+        .map(|r| format!("\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let code = format!("hl.config({{ windowrulev2 = {{ {list} }} }})");
     let reply = command(&format!("eval {code}"))?;
     // `ok` on success; anything else (including an empty reply from a build
     // that answers with nothing) is reported, but never fatal.
@@ -111,4 +123,9 @@ pub fn apply_float_rules(title: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Single-window convenience wrapper around [`apply_rules`].
+pub fn apply_float_rules(title: &str) -> Option<&'static str> {
+    apply_rules(&[title])
 }
