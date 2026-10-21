@@ -426,11 +426,23 @@ impl Device for AdbDevice {
 pub struct DryRunDevice {
     pub log: RefCell<Vec<String>>,
     pub next_uri: RefCell<u32>,
+    /// What `am get-current-user` would answer. A dry run never asks the
+    /// phone, so this is `NOX_IG_CURRENT_USER` or "0".
+    pub current: String,
 }
 
 impl DryRunDevice {
     pub fn new() -> DryRunDevice {
-        DryRunDevice::default()
+        DryRunDevice {
+            current: std::env::var("NOX_IG_CURRENT_USER").unwrap_or_else(|_| "0".into()),
+            ..DryRunDevice::default()
+        }
+    }
+    /// Pretend the phone is on `user` (the chrome passes the profile it is
+    /// mirroring, so a dry run resolves the same way a live one would).
+    pub fn with_current(mut self, user: &str) -> DryRunDevice {
+        self.current = user.to_string();
+        self
     }
     pub fn lines(&self) -> Vec<String> {
         self.log.borrow().clone()
@@ -463,7 +475,7 @@ impl Device for DryRunDevice {
     }
     fn current_user(&self) -> Result<String, String> {
         self.note(self.adb_line("shell am get-current-user"));
-        Ok("0".into())
+        Ok(self.current.clone())
     }
     fn push(&self, path: &str, user: &str) -> Result<String, String> {
         let mut n = self.next_uri.borrow_mut();
@@ -539,11 +551,20 @@ pub struct FakeDevice {
     pub shared_seen: RefCell<bool>,
     /// the most recent successful dump, replayed once `dumps` runs dry
     pub last_dump: RefCell<Option<String>>,
+    /// what `am get-current-user` answers (default "0", the Pixel's owner)
+    pub current: RefCell<String>,
 }
 
 impl FakeDevice {
     pub fn new() -> FakeDevice {
         FakeDevice::default()
+    }
+    /// A phone that is currently on `user`; tests use this to prove that a
+    /// bundle naming another profile does NOT switch it by itself.
+    pub fn with_current(user: &str) -> FakeDevice {
+        let d = FakeDevice::new();
+        *d.current.borrow_mut() = user.to_string();
+        d
     }
     pub fn with_dumps(dumps: &[&str]) -> FakeDevice {
         let d = FakeDevice::new();
@@ -593,7 +614,8 @@ impl Device for FakeDevice {
     }
     fn current_user(&self) -> Result<String, String> {
         self.calls.borrow_mut().push(Call::CurrentUser);
-        Ok("0".into())
+        let u = self.current.borrow().clone();
+        Ok(if u.is_empty() { "0".into() } else { u })
     }
     fn push(&self, path: &str, _user: &str) -> Result<String, String> {
         let index = self

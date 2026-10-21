@@ -242,6 +242,7 @@ fn ig_rows(root: &str) -> Vec<igpost::Row> {
         .map(|b| igpost::Row {
             posted: igplan::is_posted_dir(&b.dir),
             ok: b.ok(),
+            user: b.meta.user.clone().unwrap_or_default(),
             slides: b.slides.len(),
             caption_chars: b.caption.chars().count(),
             issues: b
@@ -271,6 +272,8 @@ fn ig_job(
     user: Option<String>,
     post: bool,
     dry: bool,
+    allow_switch: bool,
+    current_user: &str,
     sink: &mut dyn FnMut(String),
 ) -> Result<String, String> {
     let bundle = igmanifest::load(&dir)?;
@@ -288,6 +291,7 @@ fn ig_job(
     let approve = post && !dry;
     let opt = igrun::Options {
         user: plan.user.clone(),
+        allow_switch,
         app: plan.app.clone(),
         mime: plan.mime.clone(),
         // Both signals the engine demands are given here: the button is the
@@ -300,7 +304,7 @@ fn ig_job(
         timeouts: igrun::Timeouts::default(),
     };
     let outcome = if dry {
-        let dev = igdev::DryRunDevice::new();
+        let dev = igdev::DryRunDevice::new().with_current(current_user);
         let mut log = |pr: igrun::Progress| {
             sink(format!("[{}] {}", format!("{:?}", pr.phase).to_lowercase(), pr.line))
         };
@@ -866,6 +870,16 @@ impl App {
                 });
                 self.ig_dirty = true;
             }
+            igpost::IAct::AllowSwitch => {
+                self.ig.allow_switch = !self.ig.allow_switch;
+                self.ig.push_log(if self.ig.allow_switch {
+                    "switch-user allowed: a run may move the phone to the bundle's user"
+                        .to_string()
+                } else {
+                    "switch-user blocked: runs stay in the profile the phone is on".to_string()
+                });
+                self.ig_dirty = true;
+            }
             igpost::IAct::Stage => self.ig_start(false),
             igpost::IAct::Post => self.ig_start(true),
             igpost::IAct::None => {}
@@ -892,7 +906,10 @@ impl App {
             return;
         }
         let dry = self.ig.dry_run;
+        // Only an explicit NOX_IG_USER may switch the phone's profile. Without
+        // one the run stays on the user the mirror is showing.
         let user = std::env::var("NOX_IG_USER").ok().filter(|s| !s.is_empty());
+        let current = self.ui.user.trim_start_matches('U').to_string();
         self.ig.push_log(format!(
             "{} {} ({})",
             if post { "post" } else { "stage" },
@@ -904,12 +921,13 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.ig_rx = Some(rx);
         let dir = row.dir.clone();
+        let allow_switch = user.is_some() || self.ig.allow_switch;
         std::thread::spawn(move || {
             let tx_line = tx.clone();
             let mut sink = move |s: String| {
                 let _ = tx_line.send(IgMsg::Line(s));
             };
-            let r = ig_job(dir, user, post, dry, &mut sink);
+            let r = ig_job(dir, user, post, dry, allow_switch, &current, &mut sink);
             let _ = tx.send(IgMsg::Done(r));
         });
     }

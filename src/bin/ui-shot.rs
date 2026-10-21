@@ -312,6 +312,7 @@ fn demo_rows() -> Vec<nox_rs::igpost::Row> {
             caption_chars: 412,
             ok: true,
             posted: false,
+            user: String::new(),
             caption: "the demo bust, three ways\n\nplaster, resin, and a 3d print \
                       straight off the printer before sanding.\n\nthe middle one is still \
                       my favourite - the seam line is part of the story now.\n\n\
@@ -329,6 +330,7 @@ fn demo_rows() -> Vec<nox_rs::igpost::Row> {
             caption_chars: 980,
             ok: true,
             posted: true,
+            user: "0".into(),
             caption: "demo lookbook, shot on the walk back down.\n\n#lookbook #ridge".into(),
             issues: Vec::new(),
         },
@@ -339,6 +341,7 @@ fn demo_rows() -> Vec<nox_rs::igpost::Row> {
             caption_chars: 64,
             ok: false,
             posted: false,
+            user: String::new(),
             caption: "still writing this one".into(),
             issues: vec!["no slides in slides/ (png, jpg, jpeg, webp)".into()],
         },
@@ -356,6 +359,7 @@ fn row_of(b: &nox_ig_carousel::Bundle) -> nox_rs::igpost::Row {
         caption_chars: b.caption.chars().count(),
         ok: b.ok(),
         posted: nox_ig_carousel::plan::is_posted_dir(&b.dir),
+        user: b.meta.user.clone().unwrap_or_default(),
         caption: b.caption.clone(),
         issues: b.issues.iter().map(|i| i.msg.clone()).collect(),
     }

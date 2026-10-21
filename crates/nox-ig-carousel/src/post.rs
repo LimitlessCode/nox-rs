@@ -43,7 +43,14 @@ impl Default for Timeouts {
 /// What the caller asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
+    /// Target Android user, or "" for "whatever the phone is on". A bundle's
+    /// `post.conf` can name one too; either way a switch needs `allow_switch`.
     pub user: String,
+    /// Permit switching the foreground Android user to `user`. Off by default:
+    /// the phone is a live session, and silently bouncing it to another
+    /// profile (Instagram usually lives on user 0) is not a thing a posting
+    /// tool may do on its own.
+    pub allow_switch: bool,
     /// "instagram" | "chooser"
     pub app: String,
     pub mime: String,
@@ -64,7 +71,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
-            user: "0".into(),
+            user: String::new(),
+            allow_switch: false,
             app: "instagram".into(),
             mime: "image/*".into(),
             auto_share: false,
@@ -102,6 +110,8 @@ pub struct Progress {
 /// What actually happened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
+    /// the Android user the run actually used (resolved, never "")
+    pub user: String,
     pub uris: Vec<String>,
     pub posted: bool,
     /// the composer is filled and the human still has to tap Share
@@ -162,7 +172,11 @@ pub fn run<D: Device, F: FnMut(Progress)>(
             "post {}: {} slides, user {}, app {}, mime {}",
             plan.id(),
             plan.slides().len(),
-            opt.user,
+            if opt.user.trim().is_empty() {
+                "current"
+            } else {
+                opt.user.as_str()
+            },
             opt.app,
             opt.mime
         ),
@@ -355,7 +369,14 @@ fn plan_txt(plan: &Plan, opt: &Options, out: &Outcome, run_id: &str) -> String {
     let mut s = String::new();
     s.push_str(&format!("bundle={}\n", plan.id()));
     s.push_str(&format!("dir={}\n", plan.dir()));
-    s.push_str(&format!("user={}\n", opt.user));
+    s.push_str(&format!(
+        "user={}\n",
+        if out.user.is_empty() {
+            opt.user.as_str()
+        } else {
+            out.user.as_str()
+        }
+    ));
     s.push_str(&format!("app={}\n", opt.app));
     s.push_str(&format!("mime={}\n", opt.mime));
     s.push_str(&format!("run={run_id}\n"));
@@ -447,13 +468,41 @@ fn flow<D: Device, F: FnMut(Progress)>(
     run_id: &str,
     ev: &Option<String>,
 ) -> Result<Outcome, String> {
-    // 3. the right Android user in the foreground
-    lg.log(
-        Phase::EnsureUser,
-        format!("user: make sure Android user {} is foreground", opt.user),
-    );
-    dev.ensure_user(&opt.user)
-        .map_err(|e| format!("user: {e}"))?;
+    // 3. the right Android user in the foreground. Naming a user is not
+    //    permission to switch to it: the phone is a live session, so a
+    //    mismatch stops the run unless the caller asked for the switch.
+    let current = dev.current_user().map_err(|e| format!("user: {e}"))?;
+    // The caller's `--user`/NOX_IG_USER wins; otherwise the bundle's own
+    // `post.conf` is a *request*, not an instruction.
+    let requested = if !opt.user.trim().is_empty() {
+        opt.user.trim()
+    } else {
+        plan.user.trim()
+    };
+    let user = if requested.is_empty() {
+        current.clone()
+    } else {
+        requested.to_string()
+    };
+    if user != current {
+        if !opt.allow_switch {
+            return Err(format!(
+                "user: this bundle targets Android user {user}, but the phone is on user {current}; \
+                 pass --user {user} (CLI) or NOX_IG_USER={user} (panel) to switch on purpose"
+            ));
+        }
+        lg.log(
+            Phase::EnsureUser,
+            format!("user: switching user {current} -> {user} (you asked for it)"),
+        );
+        dev.ensure_user(&user)
+            .map_err(|e| format!("user: {e}"))?;
+    } else {
+        lg.log(
+            Phase::EnsureUser,
+            format!("user: staying on user {current}"),
+        );
+    }
 
     // 4. push every slide, in plan order; a partial push never opens the
     //    composer, so a failure here returns before share_multi.
@@ -461,7 +510,7 @@ fn flow<D: Device, F: FnMut(Progress)>(
     let mut uris: Vec<String> = Vec::with_capacity(total);
     for (i, slide) in plan.slides().iter().enumerate() {
         let uri = dev
-            .push(&slide.path, &opt.user)
+            .push(&slide.path, &user)
             .map_err(|e| format!("push: slide {}/{} {}: {e}", i + 1, total, slide.name))?;
         lg.log(
             Phase::Push,
@@ -478,10 +527,10 @@ fn flow<D: Device, F: FnMut(Progress)>(
             uris.len(),
             opt.app,
             opt.mime,
-            opt.user
+            user
         ),
     );
-    dev.share_multi(&uris, &opt.mime, &opt.app, &opt.user)
+    dev.share_multi(&uris, &opt.mime, &opt.app, &user)
         .map_err(|e| format!("share: {e}"))?;
 
     // 6. wait for the composer; advance past crop/filter once when `NEXT` is up
@@ -578,6 +627,7 @@ fn flow<D: Device, F: FnMut(Progress)>(
     shot(dev, lg, ev, "confirm.png");
 
     let mut out = Outcome {
+        user,
         uris,
         posted: false,
         waiting_for_human: !opt.auto_share,
@@ -760,6 +810,70 @@ mod tests {
             timeouts: t,
             ..Options::default()
         }
+    }
+
+    /// A bundle that names an Android user must never bounce the phone to that
+    /// profile on its own: the run stops and says how to ask for it.
+    #[test]
+    fn a_bundle_that_names_another_user_does_not_switch_the_phone() {
+        let (_b, plan) = bundle("other-user", 2, CAPTION, Some("user = 0\n"));
+        let ev = Temp::new("other-user-ev");
+        // the phone is on user 10 (the Pi profile), the bundle wants 0
+        let dev = FakeDevice::with_current("10");
+        let err = run(&dev, &plan, &opts(&ev, fast()), |_| {}).expect_err("must refuse");
+        assert!(
+            err.contains("user 0") && err.contains("on user 10"),
+            "the error must name both users: {err}"
+        );
+        assert!(err.contains("--user 0"), "and how to do it on purpose: {err}");
+        let calls = dev.calls();
+        assert!(
+            !calls.iter().any(|c| matches!(c, Call::EnsureUser(_))),
+            "nothing may switch the user: {calls:?}"
+        );
+        assert!(dev.pushes().is_empty(), "and nothing may be pushed: {calls:?}");
+        assert!(dev.taps().is_empty());
+    }
+
+    /// The same bundle, same phone, but a human asked for the switch.
+    #[test]
+    fn allow_switch_switches_and_reports_the_resolved_user() {
+        let (_b, plan) = bundle("force-user", 2, CAPTION, Some("user = 0\n"));
+        let ev = Temp::new("force-user-ev");
+        let dev = FakeDevice::with_dumps(&[CROP, COMPOSER]);
+        *dev.current.borrow_mut() = "10".into();
+        let mut opt = opts(&ev, fast());
+        opt.allow_switch = true;
+        let out = run(&dev, &plan, &opt, |_| {}).unwrap();
+        assert_eq!(out.user, "0");
+        assert_eq!(
+            dev.calls().iter().find(|c| matches!(c, Call::EnsureUser(_))),
+            Some(&Call::EnsureUser("0".into()))
+        );
+        // and the pushes went to the user that was asked for
+        assert!(dev.pushes().len() == 2);
+        let txt = std::fs::read_to_string(evidence_dir_of(&ev, &plan).join("plan.txt")).unwrap();
+        assert!(txt.contains("user=0"), "{txt}");
+    }
+
+    /// A bundle that names no user runs in whatever profile the phone is on,
+    /// and says so instead of calling `am switch-user`.
+    #[test]
+    fn a_bundle_without_a_user_stays_on_the_current_profile() {
+        let (_b, plan) = bundle("current-user", 2, CAPTION, None);
+        assert_eq!(plan.user, "", "planning must not assume a profile");
+        let ev = Temp::new("current-user-ev");
+        let dev = FakeDevice::with_dumps(&[CROP, COMPOSER]);
+        *dev.current.borrow_mut() = "10".into();
+        let out = run(&dev, &plan, &opts(&ev, fast()), |_| {}).unwrap();
+        assert_eq!(out.user, "10");
+        let calls = dev.calls();
+        assert!(
+            !calls.iter().any(|c| matches!(c, Call::EnsureUser(_))),
+            "no switch for the profile we are already in: {calls:?}"
+        );
+        let txt = std::fs::read_to_string(evidence_dir_of(&ev, &plan).join("plan.txt")).unwrap();
+        assert!(txt.contains("user=10"), "{txt}");
     }
 
     /// The one `<evidence>/<id>-<run>` directory the run created.

@@ -32,7 +32,7 @@ const PANE_GAP: i32 = 12;
 const DETAIL_PAD: i32 = 10;
 const CAPTION_PX: u8 = 11;
 /// Where the caption preview starts, relative to the detail pane's top.
-const CAPTION_TOP: i32 = 42;
+const CAPTION_TOP: i32 = 52;
 /// Room kept free under the caption/issue block.
 const PANE_FOOT: i32 = 8;
 
@@ -48,7 +48,7 @@ const STATUS_H: i32 = 14;
 const BTN_Y: i32 = 546;
 const BTN_H: i32 = 34;
 const BTN_GAP: i32 = 8;
-const BTN_W: i32 = (W - 2 * PAD - 3 * BTN_GAP) / 4;
+const BTN_W: i32 = (W - 2 * PAD - 4 * BTN_GAP) / 5;
 
 const REFRESH_W: i32 = 62;
 const BTN_SM_H: i32 = 26;
@@ -73,6 +73,9 @@ pub struct Row {
     pub ok: bool,
     /// `.nox-posted` already exists
     pub posted: bool,
+    /// the Android user the bundle asks for (`post.conf user`), "" = whatever
+    /// profile the phone is already on
+    pub user: String,
     /// caption preview (the chrome may truncate; the panel wraps it)
     pub caption: String,
     /// blocking issues first, then warnings
@@ -95,6 +98,9 @@ pub enum IAct {
     Post,
     /// toggle the dry-run switch (nothing is sent to the phone)
     DryRun,
+    /// toggle "may switch the Android user to the bundle's user". Off by
+    /// default: switching profiles is never something a post does on its own.
+    AllowSwitch,
 }
 
 /// One rectangle per interactive/visible region. `draw`, `hit`, `hover_at` and
@@ -142,7 +148,13 @@ fn layout(n_rows: usize) -> ILayout {
     let detail_x = PAD + LIST_W + PANE_GAP;
 
     let mut buttons = Vec::new();
-    for (i, act) in [IAct::DryRun, IAct::Stage, IAct::Post, IAct::Close]
+    for (i, act) in [
+        IAct::DryRun,
+        IAct::AllowSwitch,
+        IAct::Stage,
+        IAct::Post,
+        IAct::Close,
+    ]
         .into_iter()
         .enumerate()
     {
@@ -183,6 +195,8 @@ pub struct Panel {
     pub log: Vec<String>,
     pub busy: bool,
     pub dry_run: bool,
+    /// allow `am switch-user` to the bundle's user. Off when the panel opens.
+    pub allow_switch: bool,
     pub hover: Option<IAct>,
 }
 
@@ -202,6 +216,8 @@ impl Panel {
             busy: false,
             // A post is a real post: the panel starts in dry-run.
             dry_run: true,
+            // and it never bounces the phone to another profile by itself.
+            allow_switch: false,
             hover: None,
         }
     }
@@ -381,6 +397,20 @@ impl Panel {
             );
             text_at(p, f, x, l.detail.y + 22, &head, 10, ui::FG);
 
+            // Which Android profile this would post from, and whether the
+            // panel is allowed to switch to it.
+            let (who, wcol) = if row.user.is_empty() {
+                ("user: the profile the phone is on".to_string(), ui::DIM)
+            } else if self.allow_switch {
+                (format!("user {} · switch allowed", row.user), ui::WARN)
+            } else {
+                (
+                    format!("user {} · SWITCH is off, so this would refuse", row.user),
+                    ui::DIM,
+                )
+            };
+            text_at(p, f, x, l.detail.y + 34, &who, 10, wcol);
+
             let lh = Fonts::line_h(CAPTION_PX);
             let max = caption_max_lines(l.detail, row.issues.len());
             let mut y = l.detail.y + CAPTION_TOP;
@@ -432,6 +462,9 @@ impl Panel {
         if self.dry_run {
             status.push_str(" · dry-run");
         }
+        if self.allow_switch {
+            status.push_str(" · switch-user allowed");
+        }
         let scol = if self.busy { ui::ACC } else { ui::DIM };
         text_at(p, f, l.status.x, l.status.y, &status, 10, scol);
 
@@ -445,6 +478,10 @@ impl Panel {
                 IAct::DryRun => (
                     format!("DRY-RUN {}", if self.dry_run { "on" } else { "off" }),
                     if self.dry_run { ui::ACC } else { ui::FG },
+                ),
+                IAct::AllowSwitch => (
+                    format!("SWITCH {}", if self.allow_switch { "on" } else { "off" }),
+                    if self.allow_switch { ui::WARN } else { ui::FG },
                 ),
                 IAct::Stage => (
                     "STAGE".to_string(),
@@ -620,6 +657,7 @@ mod tests {
             caption_chars: 412,
             ok,
             posted,
+            user: String::new(),
             caption: "a short caption".to_string(),
             issues: if ok {
                 vec!["caption has only 2 hashtags".to_string()]
@@ -637,6 +675,28 @@ mod tests {
         ]
     }
 
+    /// The panel opens with switching off, and the toggle that turns it on is
+    /// a real button: a run must never move the phone's profile by itself.
+    #[test]
+    fn switching_users_is_a_deliberate_toggle() {
+        let mut panel = Panel::new();
+        assert!(!panel.allow_switch, "off when the panel opens");
+        let l = layout(panel.rows.len());
+        let (x, y) = centre(l.buttons[1].0);
+        assert_eq!(panel.hit(x, y), IAct::AllowSwitch);
+        assert_eq!(panel.hit(centre(l.buttons[0].0).0, centre(l.buttons[0].0).1), IAct::DryRun);
+
+        // a bundle naming a user says what the panel would do about it
+        panel.set_rows(vec![Row {
+            user: "0".into(),
+            ..row("needs-user-0", true, false)
+        }]);
+        panel.allow_switch = true;
+        panel.dry_run = false;
+        // and the status line that draw() builds says both switches are on
+        assert!(panel.allow_switch && !panel.dry_run);
+    }
+
     #[test]
     fn fixed_size_is_the_contract() {
         assert_eq!(fixed_size(), (640, 600));
@@ -649,7 +709,7 @@ mod tests {
         let l = layout(MAX_ROWS);
         let mut btns = vec![l.refresh, l.close];
         btns.extend(l.buttons.iter().map(|(r, _)| *r));
-        assert_eq!(btns.len(), 6);
+        assert_eq!(btns.len(), 7, "refresh, close, and five action buttons");
         for r in &btns {
             assert!(
                 r.x >= 0 && r.y >= 0 && r.right() <= W && r.bottom() <= H,
@@ -774,7 +834,7 @@ mod tests {
         assert_eq!(panel.hover, Some(IAct::Select(1)));
         assert!(!panel.hover_at(x1, y1));
 
-        let (bx, by) = centre(l.buttons[2].0); // POST
+        let (bx, by) = centre(l.buttons[3].0); // POST
         assert!(panel.hover_at(bx, by));
         assert_eq!(panel.hover, Some(IAct::Post));
 

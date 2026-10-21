@@ -59,7 +59,8 @@ Rules:
 - Caption precedence: `caption.txt` → `caption.md` → `post.conf` `caption=` →
   `COPY.md` (the section under the first heading containing "caption").
 - `post.conf` is `key = value`, `#` comments, blank lines ignored. Keys:
-  `user`, `app` (`instagram`|`chooser`), `mime`, `first_comment`, `alt`
+  `user` (optional: absent = stay on the phone's current profile), `app`
+(`instagram`|`chooser`), `mime`, `first_comment`, `alt`
   (repeatable, slide order), `caption`. Unknown keys ignored.
 - `.nox-posted` is **one `key=value` per line**, written by `post.rs`:
   `bundle=…`, `posted=<unix ts>`, `slides=N`, `caption_sha=<8 hex>`,
@@ -166,7 +167,7 @@ desc/text; `is_posted_screen` looks for `POSTED` text/desc.
 
 ```rust
 pub struct Timeouts { composer_ms, posted_ms, step_ms, poll_ms }  // Default given
-pub struct Options { user, app, mime, auto_share, approve, first_comment,
+pub struct Options { user, allow_switch: bool, app, mime, auto_share, approve, first_comment,
                      force, evidence: Option<String>, timeouts }
 pub enum Phase { Start, EnsureUser, Push, Share, Composer, Caption, Confirm, Post, Assert, Done }
 pub struct Progress { phase, line }
@@ -182,7 +183,10 @@ pub fn watch_posted<D: Device>(dev: &D, plan: &Plan, timeout_ms: u64, poll_ms: u
 
 1. marker guard — `plan.is_posted() && !opt.force` is an `Err` naming the marker;
 2. `auto_share && !approve` is an `Err`; `auto_share && !.confirm` is an `Err`;
-3. `ensure_user(opt.user)`;
+3. resolve the Android user: `opt.user` (or the bundle's `user`) if named,
+   else `current_user()`; a named user that is not the current one is a
+   **refusal** unless `Options.allow_switch` (CLI `--user`, panel `SWITCH`,
+   `NOX_IG_USER`) — no implicit profile switching, ever;
 4. `push()` each slide **in plan order**, collect the uris; any failure stops
    before the share intent (a partial push must never open the composer);
 5. `share_multi(uris, mime, app, user)`;
@@ -276,8 +280,14 @@ Deliberate deviations from the text above, all on the safe side:
   signals away from a real publish.
 - The chrome loads and validates the bundle on the worker thread (not the UI
   thread), so a slow disk or a bad bundle cannot stall a frame.
+- **No implicit Android user switch.** `Plan.user` defaults to `""` (= "the
+  profile the phone is on"), and a named user that differs from the current one
+  is a refusal unless the caller allows it (`Options.allow_switch`, set only by
+  CLI `--user`, the panel's `SWITCH` toggle, or `NOX_IG_USER`). Added after a
+  live run bounced the phone from user 10 to user 0 on its own; `Outcome.user`
+  and the evidence `plan.txt` now record the *resolved* user, not the request.
 
-Verified: `cargo test --release --workspace` (73 + 14 + 79 tests green),
+Verified: `cargo test --release --workspace` (76 + 14 + 80 tests green),
 `cargo build --release`, `cargo build --release --no-default-features`,
 `nox-ig inspect` on the demo bundle, `nox-ig stage --dry-run`,
 `ui-shot --ig` → `assets/ig-panel.png`.

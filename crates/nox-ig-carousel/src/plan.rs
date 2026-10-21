@@ -119,7 +119,7 @@ impl Bundle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub bundle: Bundle,
-    /// Android user id
+    /// Android user id, or "" for "the user the phone is already on"
     pub user: String,
     /// "instagram" | "chooser"
     pub app: String,
@@ -304,10 +304,13 @@ pub fn plan(b: Bundle, user: Option<&str>) -> Result<Plan, Vec<Issue>> {
     if !errs.is_empty() {
         return Err(issues);
     }
+    // An EMPTY user means "whatever the phone is on". Planning never assumes a
+    // profile: switching Android users is somebody's live session, so it only
+    // ever happens when a human names the user (see `post::Options::allow_switch`).
     let user = user
         .map(|s| s.to_string())
         .or_else(|| b.meta.user.clone())
-        .unwrap_or_else(|| "0".to_string());
+        .unwrap_or_default();
     let app = b
         .meta
         .app

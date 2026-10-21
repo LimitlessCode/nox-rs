@@ -117,7 +117,29 @@ idle - dry-run      DRY-RUN on   STAGE   POST   CLOSE
 
 `NOX_IG_ROOT` points the panel at another watch directory; `NOX_IG_OPEN=1`
 starts with it open (used by the headless screenshots); `NOX_IG_USER`
-overrides the Android user for one run.
+overrides the Android user for one run *and* permits the switch.
+
+The panel has two switches, both off when it opens:
+
+| button | off (default) | on |
+| --- | --- | --- |
+| `DRY-RUN` | real adb calls | nothing reaches the phone |
+| `SWITCH` | stay in the profile the phone is on | may `am switch-user` to the bundle's user |
+
+## Android users
+
+Instagram usually lives on **user 0**, while the mirror often runs on a second
+profile (`user 10`). The tool does **not** switch profiles on its own: a bundle
+that names `user = 0` while the phone is on `10` stops with
+
+```
+user: this bundle targets Android user 0, but the phone is on user 10;
+pass --user 0 (CLI) or NOX_IG_USER=0 (panel) to switch on purpose
+```
+
+An empty `user` (the default) means "whatever profile the phone is already on",
+and the run logs `user: staying on user 10`. Pushes, the share intent and the
+evidence `plan.txt` all use that resolved user.
 
 ## Safety rails
 
@@ -130,6 +152,9 @@ overrides the Android user for one run.
   tapping again.
 - The mirror keeps running: the panel is a separate toplevel, the engine uses
   its own adb calls, and no step touches `scrcpy`.
+- Switching the foreground Android user is opt-in twice over: `--user` on the
+  CLI, `SWITCH on` in the panel (or `NOX_IG_USER`). Without one of those the
+  run refuses rather than bouncing somebody's live profile.
 
 ## Screenshot
 

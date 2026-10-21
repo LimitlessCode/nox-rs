@@ -601,6 +601,9 @@ fn options_for(cmd: &Cmd, p: &plan::Plan) -> post::Options {
         user: p.user.clone(),
         app: p.app.clone(),
         mime: p.mime.clone(),
+        // ONLY an explicit `--user` may switch the phone's profile: naming a
+        // user is a deliberate act, and the engine refuses otherwise.
+        allow_switch: user_of(cmd).is_some(),
         ..post::Options::default()
     };
     match cmd {
