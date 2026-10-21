@@ -90,6 +90,8 @@ pub enum Action {
     /// arm the coordinate probe: a click on the mirror becomes a `tap(x,y)`
     /// recipe line in the console instead of a touch on the phone
     Probe,
+    /// open/close the pop-out Instagram carousel panel (`ig-carousel` feature)
+    IgPost,
     /// start dragging the window itself
     DragStart,
     ShareRow(usize),

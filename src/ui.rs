@@ -54,7 +54,7 @@ pub const LEFT: [Action; 9] = [
 ];
 
 /// Right rail, top to bottom.
-pub const RIGHT: [Action; 10] = [
+pub const RIGHT: [Action; 11] = [
     Action::ScreenOff,
     Action::Mirror,
     Action::Transfers,
@@ -62,6 +62,7 @@ pub const RIGHT: [Action; 10] = [
     Action::ArmIg,
     Action::ClearDone,
     Action::Settings,
+    Action::IgPost,
     Action::Probe,
     Action::DragStart,
     Action::Quit,
@@ -483,6 +484,7 @@ pub fn glyph(a: Action) -> &'static str {
         Action::ArmIg => "@",
         Action::ClearDone => "✕",
         Action::Settings => "\u{2699}",
+        Action::IgPost => "▦",
         Action::DragStart => "≡",
         Action::Quit => "Q",
         Action::Probe => "◎",
@@ -627,6 +629,7 @@ pub fn hover_label(a: Action, ui: &Ui) -> Option<(&'static str, String)> {
         ),
         Action::PickFiles => t("Send files", "picks files on this PC to send"),
         Action::Settings => t("Settings", "opens the panel: icon pack and options"),
+        Action::IgPost => t("Carousel", "stages carousel slides + caption on the phone"),
         Action::Probe => t(
             "Probe",
             if ui.probe {
@@ -1376,7 +1379,7 @@ mod tests {
     /// GLYPH_ACTIONS between ClearDone and DragStart, with a glyph and tooltip.
     #[test]
     fn settings_button_is_wired_in() {
-        assert_eq!(RIGHT.len(), 10);
+        assert_eq!(RIGHT.len(), 11);
         assert_eq!(RIGHT[6], Action::Settings, "Settings takes the first spacer");
         assert!(RIGHT.contains(&Action::Settings));
         assert_eq!(GLYPH_ACTIONS.len(), 18);
@@ -1493,8 +1496,8 @@ mod tests {
     /// atlas icon (so it stays out of GLYPH_ACTIONS), a glyph and a tooltip.
     #[test]
     fn probe_button_replaces_the_hole_in_the_right_rail() {
-        assert_eq!(RIGHT.len(), 10, "the rail keeps its length");
-        assert_eq!(RIGHT[7], Action::Probe, "Probe takes the old spacer");
+        assert_eq!(RIGHT.len(), 11, "the rail keeps its length");
+        assert_eq!(RIGHT[8], Action::Probe, "Probe takes the old spacer");
         assert!(!RIGHT.contains(&Action::None), "no holes left in the rail");
         assert!(
             !GLYPH_ACTIONS.contains(&Action::Probe),
@@ -1509,7 +1512,7 @@ mod tests {
 
         let l = build(base_w(), BASE_H, false, TRAY_W, 0);
         let r = l.find(Action::Probe).expect("Probe is a button");
-        assert_eq!(r, l.right[7]);
+        assert_eq!(r, l.right[8]);
         assert_eq!(Ui::new().hit(&l, r.x + 1, r.y + 1, 0), Action::Probe);
     }
 
@@ -1526,6 +1529,37 @@ mod tests {
             f.text_w(glyph(Action::Probe), 16, false) > 0,
             "◎ has no advance width at rail size"
         );
+    }
+
+    /// The carousel panel is the same shape as Probe: a rail button with a
+    /// font glyph (no atlas icon), a tooltip, and a real hit-test target.
+    #[test]
+    fn carousel_button_sits_next_to_settings() {
+        assert_eq!(RIGHT.len(), 11);
+        assert_eq!(RIGHT[7], Action::IgPost, "Carousel sits under Settings");
+        assert!(
+            !GLYPH_ACTIONS.contains(&Action::IgPost),
+            "IgPost has no atlas icon and must stay out of GLYPH_ACTIONS"
+        );
+        assert_eq!(glyph(Action::IgPost), "\u{25a6}");
+        assert!(icons::icon_name(Action::IgPost).is_none());
+        assert!(
+            hover_label(Action::IgPost, &Ui::new()).is_some(),
+            "Carousel must have a tooltip"
+        );
+
+        let l = build(base_w(), BASE_H, false, TRAY_W, 0);
+        let r = l.find(Action::IgPost).expect("Carousel is a button");
+        assert_eq!(r, l.right[7]);
+        assert_eq!(Ui::new().hit(&l, r.x + 1, r.y + 1, 0), Action::IgPost);
+
+        // and the glyph is real ink in DejaVu, not a tofu box
+        let data = std::fs::read(REG).expect("DejaVuSans.ttf must be installed");
+        let font = fontdue::Font::from_bytes(data, fontdue::FontSettings::default())
+            .expect("DejaVuSans.ttf must parse");
+        assert_ne!(font.lookup_glyph_index('\u{25a6}'), 0, "▦ is missing from DejaVuSans");
+        let mut f = fonts();
+        assert!(f.text_w(glyph(Action::IgPost), 16, false) > 0);
     }
 
     /// (p) the two content painters put ink inside their own card and nowhere

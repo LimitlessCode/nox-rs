@@ -1,0 +1,22 @@
+[package]
+name = "nox-ig-carousel"
+version = "0.1.0"
+edition = "2021"
+description = "Stage, validate and post Instagram carousels (slides + caption) to an Android phone over adb"
+license = "MIT"
+repository = "https://github.com/LimitlessCode/nox-rs"
+keywords = ["instagram", "carousel", "adb", "automation"]
+categories = ["command-line-utilities"]
+
+# Zero external dependencies on purpose: this crate must build, test and ship
+# on its own (`cargo build -p nox-ig-carousel`), without the chrome crate and
+# without anything from crates.io beyond the standard library.
+[dependencies]
+
+[lib]
+name = "nox_ig_carousel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nox-ig"
+path = "src/bin/nox-ig.rs"

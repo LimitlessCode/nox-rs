@@ -2,7 +2,7 @@
 //! so the layout can be checked without a compositor.
 //!
 //! Usage: ui-shot [--tray] [--rows N] [--tip ACTION] [--out PATH]
-//!                 [--icons [PACK]] [--settings [PACK]]
+//!                 [--icons [PACK]] [--settings [PACK]] [--ig [DIR]]
 //!
 //! `--tip ACTION` runs the real hover path (dwell + label + placement) and
 //! paints the resulting panel, so the tooltip can be checked without a
@@ -11,6 +11,11 @@
 //! `--icons [PACK]` and `--settings [PACK]` render the pack contact sheet and
 //! the pop-out settings panel through the real painter into a PNG. Both are
 //! completely headless: no X connection is opened at all.
+//!
+//! `--ig [DIR]` does the same for the Instagram carousel pop-out: it reads the
+//! bundles in DIR (read-only) when one is given and otherwise paints the demo
+//! rows, so the PNG always shows a list. `--no-default-features` drops the
+//! flag's body with the `ig-carousel` module it draws.
 use nox_rs::render::{Fonts, Painter};
 use nox_rs::types::{Action, Item, ItemState};
 use nox_rs::{icons, icons_gen, ui, x11};
@@ -58,6 +63,18 @@ fn check_glyphs(path: &str) -> Vec<(Action, char)> {
         }
     }
     missing
+}
+
+/// Consume the optional directory argument after `--ig`. A following `--flag`
+/// is never taken as a directory.
+fn take_dir(args: &[String], i: &mut usize) -> Option<String> {
+    if let Some(a) = args.get(*i + 1) {
+        if !a.starts_with("--") {
+            *i += 1;
+            return Some(a.clone());
+        }
+    }
+    None
 }
 
 /// Consume the optional pack argument after `--icons` / `--settings`, or fall
@@ -279,6 +296,125 @@ fn run_settings(pack: &str, out: Option<&str>) {
     );
 }
 
+// ---------------------------------------------------------------- IG panel
+
+/// The rows `--ig` paints when no directory was given (or the directory had
+/// no bundles): one ready bundle with a real-looking caption, one already
+/// posted, one that cannot be posted. Bumped by hand only.
+#[cfg(feature = "ig-carousel")]
+fn demo_rows() -> Vec<nox_rs::igpost::Row> {
+    use nox_rs::igpost::Row;
+    vec![
+        Row {
+            id: "demo-piece".into(),
+            dir: "/home/user/Pictures/ig-carousels/demo-piece".into(),
+            slides: 3,
+            caption_chars: 412,
+            ok: true,
+            posted: false,
+            caption: "the demo bust, three ways\n\nplaster, resin, and a 3d print \
+                      straight off the printer before sanding.\n\nthe middle one is still \
+                      my favourite - the seam line is part of the story now.\n\n\
+                      #sculpture #process #demo"
+                .into(),
+            issues: vec![
+                "slide 2 is 1080x1440 (4:5 target is 1080x1350)".into(),
+                "caption has only 3 hashtags".into(),
+            ],
+        },
+        Row {
+            id: "demo-lookbook".into(),
+            dir: "/home/user/Pictures/ig-carousels/demo-lookbook".into(),
+            slides: 5,
+            caption_chars: 980,
+            ok: true,
+            posted: true,
+            caption: "demo lookbook, shot on the walk back down.\n\n#lookbook #ridge".into(),
+            issues: Vec::new(),
+        },
+        Row {
+            id: "draft-wip".into(),
+            dir: "/home/user/Pictures/ig-carousels/draft-wip".into(),
+            slides: 0,
+            caption_chars: 64,
+            ok: false,
+            posted: false,
+            caption: "still writing this one".into(),
+            issues: vec!["no slides in slides/ (png, jpg, jpeg, webp)".into()],
+        },
+    ]
+}
+
+/// One `Bundle` from the carousel crate as the panel wants it. Read-only: the
+/// shot never touches a bundle, it only reads what `discover` already found.
+#[cfg(feature = "ig-carousel")]
+fn row_of(b: &nox_ig_carousel::Bundle) -> nox_rs::igpost::Row {
+    nox_rs::igpost::Row {
+        id: b.id.clone(),
+        dir: b.dir.clone(),
+        slides: b.slides.len(),
+        caption_chars: b.caption.chars().count(),
+        ok: b.ok(),
+        posted: nox_ig_carousel::plan::is_posted_dir(&b.dir),
+        caption: b.caption.clone(),
+        issues: b.issues.iter().map(|i| i.msg.clone()).collect(),
+    }
+}
+
+/// The Instagram carousel pop-out at its exact toplevel size.
+#[cfg(feature = "ig-carousel")]
+fn run_ig(dir: Option<&str>, out: Option<&str>) {
+    use nox_rs::igpost;
+
+    let out = out
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "assets/ig-panel.png".to_string());
+
+    let (rows, src) = match dir {
+        Some(d) => {
+            let rows: Vec<igpost::Row> = nox_ig_carousel::manifest::discover(d)
+                .iter()
+                .map(row_of)
+                .collect();
+            if rows.is_empty() {
+                // an empty (or missing) root must still write a useful shot
+                (demo_rows(), "demo")
+            } else {
+                (rows, d)
+            }
+        }
+        None => (demo_rows(), "demo"),
+    };
+    let n = rows.len();
+
+    let (w, h) = igpost::fixed_size();
+    let mut fonts = load_fonts();
+    let mut panel = igpost::Panel::new();
+    panel.open = true;
+    panel.set_rows(rows);
+    panel.push_log(format!("discovered {n} bundle(s)"));
+    panel.push_log("dry-run: nothing is sent to the phone");
+    let mut pix = vec![0u32; (w * h) as usize];
+    {
+        let mut p = Painter::new(&mut pix, w, h);
+        panel.draw(&mut p, &mut fonts);
+    }
+
+    if let Err(e) = write_png(&out, w as u32, h as u32, &rgb_bytes(&pix)) {
+        eprintln!("ui-shot: {e}");
+        std::process::exit(1);
+    }
+    println!("ig={src} size={w}x{h} rows={n} out={out}");
+}
+
+/// `--no-default-features` drops the panel module, so the flag reports itself
+/// instead of silently painting the chrome.
+#[cfg(not(feature = "ig-carousel"))]
+fn run_ig(_dir: Option<&str>, _out: Option<&str>) {
+    eprintln!("ui-shot: --ig needs the ig-carousel feature (default on)");
+    std::process::exit(2);
+}
+
 /// The existing chrome shot: unchanged behaviour and stdout line.
 fn run_chrome(tray: bool, rows: usize, out: Option<String>, tip: Option<Action>) {
     let out = out.unwrap_or_else(|| "/tmp/nox-rs-ui.ppm".to_string());
@@ -384,6 +520,7 @@ enum Job {
     Chrome,
     Icons(String),
     Settings(String),
+    Ig(Option<String>),
 }
 
 fn main() {
@@ -411,6 +548,7 @@ fn main() {
             }
             "--icons" => job = Job::Icons(take_pack(&args, &mut i)),
             "--settings" => job = Job::Settings(take_pack(&args, &mut i)),
+            "--ig" => job = Job::Ig(take_dir(&args, &mut i)),
             _ => {}
         }
         i += 1;
@@ -419,6 +557,7 @@ fn main() {
     match job {
         Job::Icons(pack) => run_icons(&pack, out.as_deref()),
         Job::Settings(pack) => run_settings(&pack, out.as_deref()),
+        Job::Ig(dir) => run_ig(dir.as_deref(), out.as_deref()),
         Job::Chrome => run_chrome(tray, rows, out, tip),
     }
 }

@@ -6,6 +6,10 @@ pub mod embed;
 pub mod hypr;
 pub mod icons;
 pub mod icons_gen;
+/// Instagram carousel uploader panel. Ships with the optional `ig-carousel`
+/// feature; the engine itself lives in the separate `nox-ig-carousel` crate.
+#[cfg(feature = "ig-carousel")]
+pub mod igpost;
 pub mod probe;
 pub mod queue;
 pub mod render;

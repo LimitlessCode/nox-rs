@@ -1,14 +1,27 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
 [package]
 name = "nox-rs"
 version = "0.1.0"
 edition = "2021"
 description = "pixel-nox in Rust: Hyprland-managed X11 chrome around an embedded scrcpy mirror"
 
+[features]
+# The Instagram carousel uploader is a SEPARATE crate (crates/nox-ig-carousel)
+# so it can be shipped, versioned and published on its own. Building the chrome
+# with `--no-default-features` removes it completely: no rail button, no
+# pop-out, no crate in the dependency graph.
+default = ["ig-carousel"]
+ig-carousel = ["dep:nox-ig-carousel"]
+
 [dependencies]
 x11rb = { version = "0.14", features = ["shm"] }
 serde_json = "1"
 libc = "0.2"
 fontdue = "0.9"
+nox-ig-carousel = { path = "crates/nox-ig-carousel", version = "0.1.0", optional = true }
 
 [[bin]]
 name = "nox-rs"

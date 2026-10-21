@@ -105,6 +105,8 @@ pub fn icon_name(a: Action) -> Option<&'static str> {
         // no atlas icon: Probe draws its glyph from `ui::glyph` (and must stay
         // out of GLYPH_ACTIONS, which asserts atlas coverage)
         Action::Probe => return None,
+        // no atlas icon either: the carousel panel draws `▦` from `ui::glyph`
+        Action::IgPost => return None,
         Action::None | Action::ShareRow(_) | Action::RemoveRow(_) => return None,
     })
 }
