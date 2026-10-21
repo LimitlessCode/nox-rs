@@ -87,6 +87,9 @@ pub enum Action {
     ClearDone,
     /// open/close the pop-out settings panel (icon pack picker)
     Settings,
+    /// arm the coordinate probe: a click on the mirror becomes a `tap(x,y)`
+    /// recipe line in the console instead of a touch on the phone
+    Probe,
     /// start dragging the window itself
     DragStart,
     ShareRow(usize),

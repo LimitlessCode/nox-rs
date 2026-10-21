@@ -5,13 +5,14 @@
 //! its window is reparented into ours as a child, so it renders on top of our
 //! pixels. Nothing on this thread may fork/exec or block: the compositor is
 //! queried over its IPC socket and every adb call lives on a worker thread.
-use nox_rs::{dnd, embed, hypr, icons, queue, render, settings, transfer, types, ui, x11};
+use nox_rs::{console, dnd, embed, hypr, icons, probe, queue, render, settings, status, transfer, types, ui, x11};
 
 use render::{Fonts, Painter};
 use types::{Action, Rect};
 use x11::X;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use x11rb::protocol::xproto::Window;
 use x11rb::protocol::Event;
@@ -177,20 +178,44 @@ struct App {
     settings: settings::Settings,
     settings_mapped: bool,
     settings_dirty: bool,
+    /// dock console: scrollback + the line being typed (never does I/O)
+    console: console::Console,
+    /// last device snapshot the STATUS card drew
+    status: status::Status,
+    /// `wm size` of the phone, for the coordinate probe; (0,0) = not known yet
+    dev: (i32, i32),
+    /// worker -> UI: device snapshot + device size, every few seconds
+    status_rx: Receiver<(status::Status, (i32, i32))>,
+    /// worker -> UI: output lines of the console command, None = finished
+    cmd_rx: Option<Receiver<Option<String>>>,
 }
 
 impl App {
     fn new() -> Result<App, String> {
         let cfg = Arc::new(transfer::Cfg::from_env());
-        let title = std::env::var("NOX_TITLE").unwrap_or_else(|_| "PIXELNOX".into());
-        let settings_title = format!("{title} SETTINGS");
+        // The toplevel names itself after the phone it mirrors. Keep it fixed
+        // for the whole run: the float/noblur rules are matched on the title,
+        // and a later rename makes Hyprland re-evaluate them and drop the
+        // float. NOX_TITLE still overrides, for gates that need a known name.
+        let title = std::env::var("NOX_TITLE")
+            .unwrap_or_else(|_| format!("Device: {} - Running", cfg.serial));
+        let settings_title = format!("Device: {} - Settings", cfg.serial);
         let (sw, sh) = settings::fixed_size();
         let base_h = env_i("NOX_HEIGHT", 982);
         let pad = ui::PAD;
         let vh = base_h - 2 * pad;
         let vw = ((vh as f64) * (1440.0 / 2960.0)).round() as i32;
         let base_w = 2 * (pad + ui::STRIP + ui::GAP) + vw;
-        let tray_w = env_i("NOX_TRAY_W", 300);
+        let tray_w = env_i("NOX_TRAY_W", 360);
+        // The dock is on by default now (`NOX_DOCK=0` gets the old narrow
+        // chrome back). The window is created at its final width, so there is
+        // no grow-on-first-frame and no Hyprland auto-place in between.
+        let dock_open = std::env::var("NOX_DOCK").map(|v| v != "0").unwrap_or(true);
+        let win_w = if dock_open {
+            base_w + ui::TRAY_GAP + tray_w
+        } else {
+            base_w
+        };
 
         let mut x = X::connect()?;
         // Hyprland must float us (a tiling compositor would tile a plain
@@ -201,15 +226,15 @@ impl App {
         if x.verbose {
             println!("hypr rules: {:?}", rule);
         }
-        let win = x.new_window(&title, "pixel-nox", base_w as u16, base_h as u16)?;
+        let win = x.new_window(&title, "pixel-nox", win_w as u16, base_h as u16)?;
 
         // place: centred in the compositor's usable area, never under waybar
         let (mon_w, mon_h, top) = hypr::workarea()
             .map(|(_, t, _, _, w, h)| (w, h, t))
             .unwrap_or((x.sw as i32, x.sh as i32, 0));
-        let x0 = ((mon_w - base_w) / 2).max(0);
+        let x0 = ((mon_w - win_w) / 2).max(0);
         let y0 = (top + ((mon_h - top) - base_h).max(0) / 2).max(top);
-        x.move_resize(win, Rect::new(x0, y0, base_w, base_h));
+        x.move_resize(win, Rect::new(x0, y0, win_w, base_h));
         x.map(win);
         // Re-assert the position once the window is mapped. Hyprland is free to
         // auto-place a floating window at map time (it dodges whatever is
@@ -217,7 +242,7 @@ impl App {
         // enough), and it then ignores the geometry the window was created
         // with. A configure request on an ALREADY MAPPED window wins, and this
         // is what keeps the chrome in the same place after every launch.
-        x.move_resize(win, Rect::new(x0, y0, base_w, base_h));
+        x.move_resize(win, Rect::new(x0, y0, win_w, base_h));
 
         // The panel gets its own toplevel: the reparented video is an X child
         // and always stacks above its parent's pixels, so a panel drawn into
@@ -261,6 +286,28 @@ impl App {
             "U{}",
             transfer::current_user(&cfg).unwrap_or_else(|_| "?".into())
         );
+        // the dock is a fixed part of the chrome now; `NOX_DOCK=0` closes it
+        ui.tray_open = dock_open;
+
+        // Device status + `wm size` for the probe. Worker thread: six adb
+        // spawns every few seconds, never on the UI thread.
+        let (status_tx, status_rx) = mpsc::channel();
+        {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || loop {
+                let snap = status::poll(&cfg);
+                let dev = transfer::shell(&cfg, "wm size")
+                    .ok()
+                    .and_then(|o| probe::parse_wm_size(&o))
+                    .unwrap_or((0, 0));
+                if status_tx.send((snap, dev)).is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            });
+        }
+        let mut console = console::Console::new();
+        console.push("nox console: adb shell commands, Up/Down history, Esc to leave");
         // NOX_SETTINGS_OPEN=1 starts with the panel already up (headless gates)
         let settings_open = std::env::var("NOX_SETTINGS_OPEN")
             .map(|v| v == "1")
@@ -287,19 +334,24 @@ impl App {
             x0,
             y0,
             dirty: true,
-            geo: Rect::new(x0, y0, base_w, base_h),
+            geo: Rect::new(x0, y0, win_w, base_h),
             drag: None,
             mirrors: false,
             tip_win,
             tip_mapped: false,
             settings_win,
             settings_rect,
-            target: Rect::new(x0, y0, base_w, base_h),
+            target: Rect::new(x0, y0, win_w, base_h),
             settle_until: std::time::Instant::now() + std::time::Duration::from_millis(2500),
             settle_tries: 0,
             settings,
             settings_mapped: settings_open,
             settings_dirty: true,
+            console,
+            status: status::Status::default(),
+            dev: (0, 0),
+            status_rx,
+            cmd_rx: None,
         })
     }
 
@@ -435,6 +487,18 @@ impl App {
         let items = self.q.items.clone();
         let hot = self.dnd.hovering();
         self.ui.draw(&mut p, &mut self.fonts, &l, &items, hot);
+        // the two data cards are painted from live state, after the chrome pass
+        let pairs = self.status.pairs();
+        ui::draw_status(&mut p, &mut self.fonts, l.cards.status, &pairs);
+        let view = ui::ConsoleView {
+            lines: self.console.lines(),
+            input: self.console.input(),
+            cursor: self.console.cursor(),
+            prompt: self.console.prompt(),
+            scroll: self.console.scroll_offset(),
+            focus: self.ui.console_focus,
+        };
+        ui::draw_console(&mut p, &mut self.fonts, l.cards.console, &view);
         self.x.present(self.win);
         self.embed.refit(&mut self.x, l.video);
         self.dirty = false;
@@ -536,6 +600,125 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ console
+
+    /// Drain the two worker channels: device snapshots and console output.
+    /// Called once per loop iteration; never blocks.
+    fn pump_channels(&mut self) {
+        let mut changed = false;
+        loop {
+            match self.status_rx.try_recv() {
+                Ok((snap, dev)) => {
+                    self.status = snap;
+                    if dev.0 > 0 && dev.1 > 0 {
+                        self.dev = dev;
+                    }
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        let mut finished = false;
+        if let Some(rx) = &self.cmd_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Some(line)) => {
+                        self.console.push(line);
+                        changed = true;
+                    }
+                    Ok(None) | Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if finished {
+            self.cmd_rx = None;
+            self.console.set_running(false);
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// Hand the typed line to a worker: `adb shell <cmd>`, output streamed back
+    /// into the console. The UI thread never spawns a process.
+    fn run_console_command(&mut self, cmd: String) {
+        if self.console.is_running() {
+            self.console.push("busy: a command is still running");
+            self.dirty = true;
+            return;
+        }
+        self.console.push(format!("$ {cmd}"));
+        self.console.set_running(true);
+        let (tx, rx) = mpsc::channel();
+        self.cmd_rx = Some(rx);
+        let cfg = self.cfg.clone();
+        std::thread::spawn(move || {
+            match transfer::shell(&cfg, &cmd) {
+                Ok(out) => {
+                    let mut n = 0usize;
+                    for line in out.lines() {
+                        if n >= 400 {
+                            let _ = tx.send(Some("… output truncated".to_string()));
+                            break;
+                        }
+                        let _ = tx.send(Some(line.trim_end().to_string()));
+                        n += 1;
+                    }
+                    if n == 0 {
+                        let _ = tx.send(Some("(no output)".to_string()));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Some(format!("error: {e}")));
+                }
+            }
+            let _ = tx.send(None);
+        });
+        self.dirty = true;
+    }
+
+    /// Focus (or release) the console's input line. Taking the keyboard grab is
+    /// what makes typing land here instead of in the mirror; it is released on
+    /// any click outside the card and on Esc.
+    fn set_console_focus(&mut self, on: bool) {
+        if self.ui.console_focus == on {
+            return;
+        }
+        self.ui.console_focus = on;
+        if on {
+            self.x.focus(self.win);
+            if !self.x.grab_keyboard(self.win) {
+                eprintln!("console: keyboard grab refused");
+            }
+        } else {
+            self.x.ungrab_keyboard();
+        }
+        self.dirty = true;
+    }
+
+    /// A click on the mirror while the probe is armed: log the recipe line.
+    fn probe_click(&mut self, px: i32, py: i32) {
+        let v = self.layout().video;
+        let (dw, dh) = self.dev;
+        match probe::device_of(v, dw, dh, px, py) {
+            Some(t) => {
+                self.console.push(probe::recipe_line(&t));
+                self.ui.status = format!("probe: tap {} {}", t.x, t.y);
+            }
+            None => {
+                self.console
+                    .push(format!("probe: device size unknown ({dw}x{dh}) - is adb up?"));
+                self.ui.status = "probe: no device size".into();
+            }
+        }
+        self.dirty = true;
+    }
+
     fn set_tray(&mut self, open: bool) {
         self.ui.tray_open = open;
         // the layout just changed under the pointer: take the tip down and make
@@ -575,6 +758,21 @@ impl App {
             Action::Transfers => {
                 let open = !self.ui.tray_open;
                 self.set_tray(open);
+            }
+            Action::Probe => {
+                if self.ui.probe {
+                    self.ui.probe = false;
+                    self.x.ungrab_pointer();
+                    self.ui.status = "probe off".into();
+                } else if self.x.grab_pointer(self.win) {
+                    self.ui.probe = true;
+                    self.ui.status = "probe armed: click the mirror to log tap(x,y)".into();
+                } else {
+                    self.ui.probe = false;
+                    self.ui.status = "probe: pointer grab refused".into();
+                    eprintln!("probe: pointer grab refused");
+                }
+                self.dirty = true;
             }
             Action::ArmIg => {
                 self.ui.arm_ig = !self.ui.arm_ig;
@@ -642,6 +840,7 @@ impl App {
             if self.q.poll() {
                 self.dirty = true;
             }
+            self.pump_channels();
             // a still hover produces no X events, so the dwell has to wake the
             // loop itself. Never while dragging: the tooltip is suppressed then
             // and this would spin a repaint every 8 ms.
@@ -777,7 +976,28 @@ impl App {
                     return;
                 }
                 let l = self.layout();
-                let a = self.ui.hit(&l, b.event_x as i32, b.event_y as i32, self.q.items.len());
+                let (px, py) = (b.event_x as i32, b.event_y as i32);
+                // wheel over the console scrolls its scrollback (4 = up)
+                if b.detail == 4 || b.detail == 5 {
+                    if l.cards.console.contains(px, py) {
+                        self.console.scroll(if b.detail == 4 { 3 } else { -3 });
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                // armed probe: a click on the mirror is a coordinate pick, never
+                // a touch - the phone stays untouched while the grab is held
+                if self.ui.probe && l.video.contains(px, py) {
+                    self.ui.forget_tip(std::time::Instant::now());
+                    self.probe_click(px, py);
+                    return;
+                }
+                // keyboard focus follows the console card
+                let wants_keys = l.cards.console.contains(px, py);
+                if wants_keys != self.ui.console_focus {
+                    self.set_console_focus(wants_keys);
+                }
+                let a = self.ui.hit(&l, px, py, self.q.items.len());
                 // the click is the answer: drop the tooltip until the pointer
                 // rests on something again
                 self.ui.forget_tip(std::time::Instant::now());
@@ -812,6 +1032,42 @@ impl App {
                     self.dirty = true;
                 }
             }
+            Event::KeyPress(k) => {
+                if k.event != self.win || !self.ui.console_focus {
+                    return;
+                }
+                // arrows / Home / End / Delete first: they are named, not chars
+                if let Some(name) = self.x.key_name(k.detail, u16::from(k.state)) {
+                    match name {
+                        "Left" => self.console.left(),
+                        "Right" => self.console.right(),
+                        "Home" => self.console.home(),
+                        "End" => self.console.end(),
+                        "Up" => self.console.history_prev(),
+                        "Down" => self.console.history_next(),
+                        "Delete" => self.console.delete(),
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                let Some(c) = self.x.key_char(k.detail, u16::from(k.state)) else {
+                    return;
+                };
+                match c {
+                    '\n' => {
+                        if let Some(cmd) = self.console.submit() {
+                            self.run_console_command(cmd);
+                        }
+                    }
+                    '\u{8}' => self.console.backspace(),
+                    '\u{1b}' => self.set_console_focus(false),
+                    '\t' => {}
+                    c => self.console.insert(c),
+                }
+                self.dirty = true;
+            }
+            Event::KeyRelease(_) => {}
             Event::ClientMessage(_) => {}
             _ => {}
         }

@@ -454,3 +454,353 @@ impl X {
 
 /// Keep COPY_DEPTH_FROM_PARENT referenced for callers that want it.
 pub const DEPTH_FROM_PARENT: u8 = COPY_DEPTH_FROM_PARENT;
+
+// ------------------------------------------------------- input (W-C, additive)
+//
+// Probe mode needs a pointer grab (the mirror is a reparented X child, so its
+// clicks never reach us otherwise) plus a keyboard decode for the console. The
+// keycode -> keysym table is fetched once and cached in a static: a round trip
+// per keypress would be silly.
+
+use std::sync::{Mutex, OnceLock};
+
+/// Key event state bits (X11 `KeyButMask`): shift and lock.
+const STATE_SHIFT: u16 = 0x01;
+const STATE_LOCK: u16 = 0x02;
+
+// Keysyms we decode by name. (Deliberately literals: no keysym crate here.)
+const KS_BACKSPACE: u32 = 0xff08;
+const KS_TAB: u32 = 0xff09;
+const KS_RETURN: u32 = 0xff0d;
+const KS_ESCAPE: u32 = 0xff1b;
+const KS_HOME: u32 = 0xff50;
+const KS_LEFT: u32 = 0xff51;
+const KS_UP: u32 = 0xff52;
+const KS_RIGHT: u32 = 0xff53;
+const KS_DOWN: u32 = 0xff54;
+const KS_END: u32 = 0xff57;
+const KS_KP_ENTER: u32 = 0xff8d;
+const KS_DELETE: u32 = 0xffff;
+const KS_UNICODE_BASE: u32 = 0x0100_0000;
+
+/// keysym -> char, pure: no connection, no state. `shift` picks the shifted
+/// meaning of an ASCII keysym ('1' -> '!', 'a' -> 'A'). Handles Return,
+/// BackSpace, Tab, Escape, printable ASCII, Latin-1 and the Unicode keysym
+/// range (0x01000000 + codepoint). Named keys (arrows, Home/End/Delete) are
+/// *not* characters and yield None — see `keysym_name`.
+pub fn keysym_char(ks: u32, shift: bool) -> Option<char> {
+    match ks {
+        KS_RETURN | KS_KP_ENTER => Some('\n'),
+        KS_BACKSPACE => Some('\u{8}'),
+        KS_TAB => Some('\t'),
+        KS_ESCAPE => Some('\u{1b}'),
+        0x20..=0x7e => {
+            let c = char::from_u32(ks)?;
+            Some(if shift { shift_ascii(c) } else { c })
+        }
+        // Latin-1 is keysym == codepoint, which covers è, é, à, ü, ñ ...
+        0xa0..=0xff => char::from_u32(ks),
+        // Unicode keysyms: 0x01000000 | codepoint.
+        k if (k & 0xff00_0000) == KS_UNICODE_BASE && (k & 0x00ff_ffff) > 0 => {
+            char::from_u32(k & 0x00ff_ffff)
+        }
+        _ => None,
+    }
+}
+
+/// keysym -> the name `key_name` reports for non-character keys.
+pub fn keysym_name(ks: u32) -> Option<&'static str> {
+    Some(match ks {
+        KS_LEFT => "Left",
+        KS_RIGHT => "Right",
+        KS_UP => "Up",
+        KS_DOWN => "Down",
+        KS_HOME => "Home",
+        KS_END => "End",
+        KS_DELETE => "Delete",
+        _ => return None,
+    })
+}
+
+/// Shift the meaning of one unshifted ASCII character (US layout, the layout
+/// everything here assumes). Already-upper letters stay as they are.
+fn shift_ascii(c: char) -> char {
+    match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        '0' => ')',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        _ => c,
+    }
+}
+
+/// Is the shifted keysym column the one to use? Caps lock flips the shift
+/// meaning for letters only, which is what a console user expects.
+fn effective_shift(base: u32, state: u16) -> bool {
+    let mut shift = state & STATE_SHIFT != 0;
+    if state & STATE_LOCK != 0 {
+        let is_lower_letter = (0x61..=0x7a).contains(&base);
+        let is_upper_letter = (0x41..=0x5a).contains(&base);
+        if is_lower_letter || is_upper_letter {
+            shift = !shift;
+        }
+    }
+    shift
+}
+
+type KeyColumns = (u32, u32); // (unshifted, shifted)
+
+static KEYMAP: OnceLock<Mutex<Option<HashMap<u8, KeyColumns>>>> = OnceLock::new();
+
+impl X {
+    /// XGrabPointer on `win` for as long as probe mode is armed. While the grab
+    /// is active EVERY pointer event of the session goes to `win`, including
+    /// over the reparented mirror child — that is the whole point. No
+    /// confinement: XGrabPointer confines to a *window*, not a rect, and the
+    /// caller decides what a click means from its coordinates.
+    pub fn grab_pointer(&self, win: Window) -> bool {
+        let mask =
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+        let ok = self
+            .conn
+            .grab_pointer(
+                false,
+                win,
+                mask,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.status == GrabStatus::SUCCESS)
+            .unwrap_or(false);
+        let _ = self.conn.flush();
+        if !ok {
+            eprintln!("probe: grab refused");
+        }
+        ok
+    }
+
+    pub fn ungrab_pointer(&self) {
+        if let Ok(c) = self.conn.ungrab_pointer(x11rb::CURRENT_TIME) {
+            let _ = c.check();
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Keys go to our window while probe/console input is active.
+    pub fn focus(&self, win: Window) -> bool {
+        let ok = self
+            .conn
+            .set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME)
+            .map(|c| c.check().is_ok())
+            .unwrap_or(false);
+        let _ = self.conn.flush();
+        ok
+    }
+
+    pub fn grab_keyboard(&self, win: Window) -> bool {
+        let ok = self
+            .conn
+            .grab_keyboard(
+                false,
+                win,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.status == GrabStatus::SUCCESS)
+            .unwrap_or(false);
+        let _ = self.conn.flush();
+        ok
+    }
+
+    pub fn ungrab_keyboard(&self) {
+        if let Ok(c) = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME) {
+            let _ = c.check();
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// (unshifted, shifted) keysyms for one keycode, from the cached table.
+    pub fn key_columns(&self, keycode: u8) -> Option<KeyColumns> {
+        let cell = KEYMAP.get_or_init(|| Mutex::new(None));
+        let mut slot = cell.lock().ok()?;
+        if slot.is_none() {
+            *slot = Some(self.fetch_keymap());
+        }
+        slot.as_ref()?.get(&keycode).copied()
+    }
+
+    /// One round trip for the whole keycode range; stored in KEYMAP.
+    fn fetch_keymap(&self) -> HashMap<u8, KeyColumns> {
+        let mut map = HashMap::new();
+        let setup = self.conn.setup();
+        let min = setup.min_keycode;
+        let max = setup.max_keycode;
+        let count = max.saturating_sub(min).saturating_add(1);
+        if count == 0 {
+            return map;
+        }
+        let reply = self
+            .conn
+            .get_keyboard_mapping(min, count)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let Some(reply) = reply else {
+            return map;
+        };
+        let per = reply.keysyms_per_keycode.max(1) as usize;
+        for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+            let Some(kc) = min.checked_add(i as u8) else {
+                break;
+            };
+            let k0 = chunk.first().copied().unwrap_or(0);
+            // An empty shifted column means "same as unshifted".
+            let k1 = chunk.get(1).copied().filter(|k| *k != 0).unwrap_or(k0);
+            map.insert(kc, (k0, k1));
+        }
+        map
+    }
+
+    /// Decode one key event into a console character. Shift (and caps lock for
+    /// letters) picks the right keysym column; Return -> '\n', BackSpace ->
+    /// '\u{8}', Tab -> '\t', Escape -> '\u{1b}', printable ASCII, Latin-1.
+    /// None for named keys and anything unknown.
+    pub fn key_char(&self, keycode: u8, state: u16) -> Option<char> {
+        let (k0, k1) = self.key_columns(keycode)?;
+        let shift = effective_shift(k0, state);
+        let ks = if shift { k1 } else { k0 };
+        let ks = if ks == 0 { k0 } else { ks };
+        keysym_char(ks, shift)
+    }
+
+    /// Non-character keys, for the console's cursor movement / delete.
+    pub fn key_name(&self, keycode: u8, state: u16) -> Option<&'static str> {
+        let (k0, k1) = self.key_columns(keycode)?;
+        let shift = effective_shift(k0, state);
+        let ks = if shift { k1 } else { k0 };
+        keysym_name(ks).or_else(|| keysym_name(k0))
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    // X11 keycodes for a US layout, as delivered by Xvfb/xorg.
+    const KC_A: u8 = 38;
+    const KC_D: u8 = 40;
+    const KC_Z: u8 = 52;
+    const KC_0: u8 = 19;
+    const KC_9: u8 = 18;
+    const KC_RETURN: u8 = 36;
+    const KC_BACKSPACE: u8 = 22;
+    const KC_LEFTSHIFT: u8 = 50;
+
+    /// The keysym column X would give us for these keycodes.
+    fn column(keycode: u8) -> (u32, u32) {
+        match keycode {
+            KC_A => (0x61, 0x41),        // a / A
+            KC_D => (0x64, 0x44),        // d / D
+            KC_Z => (0x7a, 0x5a),        // z / Z
+            KC_0 => (0x30, 0x29),        // 0 / )
+            KC_9 => (0x39, 0x28),        // 9 / (
+            KC_RETURN => (KS_RETURN, KS_RETURN),
+            KC_BACKSPACE => (KS_BACKSPACE, KS_BACKSPACE),
+            KC_LEFTSHIFT => (0xffe1, 0xffe1), // Shift_L
+            _ => (0, 0),
+        }
+    }
+
+    /// Stand-in for `X::key_char` that never touches a connection.
+    fn decode(keycode: u8, state: u16) -> Option<char> {
+        let (k0, k1) = column(keycode);
+        let shift = effective_shift(k0, state);
+        let ks = if shift { k1 } else { k0 };
+        keysym_char(if ks == 0 { k0 } else { ks }, shift)
+    }
+
+    #[test]
+    fn letters_and_digits() {
+        assert_eq!(decode(KC_A, 0), Some('a'));
+        assert_eq!(decode(KC_D, 0), Some('d'));
+        assert_eq!(decode(KC_Z, 0), Some('z'));
+        assert_eq!(decode(KC_0, 0), Some('0'));
+        assert_eq!(decode(KC_9, 0), Some('9'));
+    }
+
+    #[test]
+    fn shift_and_caps() {
+        assert_eq!(decode(KC_A, STATE_SHIFT), Some('A'));
+        assert_eq!(decode(KC_Z, STATE_SHIFT), Some('Z'));
+        assert_eq!(decode(KC_0, STATE_SHIFT), Some(')'));
+        assert_eq!(decode(KC_9, STATE_SHIFT), Some('('));
+        // Caps lock uppercases letters but leaves digits alone.
+        assert_eq!(decode(KC_A, STATE_LOCK), Some('A'));
+        assert_eq!(decode(KC_9, STATE_LOCK), Some('9'));
+        // Caps + shift is lowercase again.
+        assert_eq!(decode(KC_A, STATE_LOCK | STATE_SHIFT), Some('a'));
+    }
+
+    #[test]
+    fn control_keys() {
+        assert_eq!(decode(KC_RETURN, 0), Some('\n'));
+        assert_eq!(decode(KC_BACKSPACE, 0), Some('\u{8}'));
+        // The shift key itself is not a character.
+        assert_eq!(decode(KC_LEFTSHIFT, STATE_SHIFT), None);
+    }
+
+    #[test]
+    fn keysym_char_edges() {
+        assert_eq!(keysym_char(KS_TAB, false), Some('\t'));
+        assert_eq!(keysym_char(KS_ESCAPE, false), Some('\u{1b}'));
+        assert_eq!(keysym_char(KS_KP_ENTER, false), Some('\n'));
+        // Latin-1 accents are keysym == codepoint.
+        assert_eq!(keysym_char(0xe9, false), Some('é'));
+        assert_eq!(keysym_char(0xe8, false), Some('è'));
+        assert_eq!(keysym_char(0xf1, false), Some('ñ'));
+        assert_eq!(keysym_char(0xfc, false), Some('ü'));
+        // Unicode keysym range.
+        assert_eq!(keysym_char(0x0100_0000 | 0x1f5a5, false), Some('🖥'));
+        // Named keys are not characters; unknown keysyms are None.
+        assert_eq!(keysym_char(KS_LEFT, false), None);
+        assert_eq!(keysym_char(0, false), None);
+        assert_eq!(keysym_char(0xffe1, false), None);
+    }
+
+    #[test]
+    fn named_keys() {
+        assert_eq!(keysym_name(KS_LEFT), Some("Left"));
+        assert_eq!(keysym_name(KS_RIGHT), Some("Right"));
+        assert_eq!(keysym_name(KS_UP), Some("Up"));
+        assert_eq!(keysym_name(KS_DOWN), Some("Down"));
+        assert_eq!(keysym_name(KS_HOME), Some("Home"));
+        assert_eq!(keysym_name(KS_END), Some("End"));
+        assert_eq!(keysym_name(KS_DELETE), Some("Delete"));
+        assert_eq!(keysym_name(0x61), None);
+    }
+}

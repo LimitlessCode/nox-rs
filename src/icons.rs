@@ -102,6 +102,9 @@ pub fn icon_name(a: Action) -> Option<&'static str> {
         Action::Settings => "settings",
         Action::DragStart => "drag",
         Action::Quit => "quit",
+        // no atlas icon: Probe draws its glyph from `ui::glyph` (and must stay
+        // out of GLYPH_ACTIONS, which asserts atlas coverage)
+        Action::Probe => return None,
         Action::None | Action::ShareRow(_) | Action::RemoveRow(_) => return None,
     })
 }

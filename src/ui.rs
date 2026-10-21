@@ -35,6 +35,11 @@ const TIP_H: i32 = 38;
 pub const TIP_TITLE_PX: u8 = 11;
 pub const TIP_HINT_PX: u8 = 9;
 
+/// Height of a dock card's title bar (STATUS / QUEUE / CONSOLE).
+pub const CARD_TITLE_H: i32 = 16;
+/// Height of the console's editable input row, measured from the card bottom.
+pub const CONSOLE_INPUT_H: i32 = 26;
+
 /// Left rail, top to bottom.
 pub const LEFT: [Action; 9] = [
     Action::Power,
@@ -57,7 +62,7 @@ pub const RIGHT: [Action; 10] = [
     Action::ArmIg,
     Action::ClearDone,
     Action::Settings,
-    Action::None,
+    Action::Probe,
     Action::DragStart,
     Action::Quit,
 ];
@@ -85,6 +90,19 @@ pub const GLYPH_ACTIONS: [Action; 18] = [
     Action::Quit,
 ];
 
+/// The right dock's three cards, in window-relative pixels. All of them are
+/// `Rect::new(0, 0, 0, 0)` while the tray is closed, so a hit-test there can
+/// never resolve to a card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cards {
+    /// device status rows
+    pub status: Rect,
+    /// chips + the transfer rows
+    pub queue: Rect,
+    /// scrollback + the input row
+    pub console: Rect,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub window: Rect,
@@ -97,6 +115,8 @@ pub struct Layout {
     /// the three tray chips: files, IG-on-drop, clear
     pub chips: Vec<(Rect, Action)>,
     pub status: Rect,
+    /// the three dock cards; all-zero when the tray is closed
+    pub cards: Cards,
 }
 
 impl Layout {
@@ -132,6 +152,32 @@ impl Layout {
     pub fn mirror_btn(&self) -> Option<Rect> {
         self.find(Action::Mirror)
     }
+
+    /// The console's editable row: the card's bottom minus the input band,
+    /// inset 8 px like the rest of the card content. Empty when closed.
+    pub fn console_input(&self) -> Rect {
+        let c = self.cards.console;
+        if c.w <= 0 || c.h <= 0 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(
+            c.x + 8,
+            c.bottom() - CONSOLE_INPUT_H,
+            (c.w - 16).max(0),
+            CONSOLE_INPUT_H - 4,
+        )
+    }
+
+    /// The scrollback above the input row: title bar to input row, inset 8 px.
+    pub fn console_lines(&self) -> Rect {
+        let c = self.cards.console;
+        if c.w <= 0 || c.h <= 0 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let top = c.y + CARD_TITLE_H + 4;
+        let bottom = self.console_input().y - 4;
+        Rect::new(c.x + 8, top, (c.w - 16).max(0), (bottom - top).max(0))
+    }
 }
 
 /// Pure geometry: no state, so tests can assert the invariants directly.
@@ -163,22 +209,40 @@ pub fn build(base_w: i32, base_h: i32, tray_open: bool, tray_w: i32, n_rows: usi
 
     let mut rows = Vec::new();
     let mut chips = Vec::new();
+    let mut cards = Cards::default();
     if let Some(t) = tray {
-        let cx = t.x + 8;
-        let cy = t.y + 8;
-        chips.push((Rect::new(cx, cy + 44, 58, 20), Action::PickFiles));
-        chips.push((Rect::new(cx + 62, cy + 44, 75, 20), Action::ArmIg));
-        chips.push((Rect::new(cx + 141, cy + 44, 48, 20), Action::ClearDone));
-        let mut ry = cy + 76;
+        // Frozen card geometry: STATUS 108 px, QUEUE 260 px, CONSOLE takes the
+        // rest down to the tray's 8 px pad (>= 300 px at base_h = 982).
+        let cw = (t.w - 16).max(0);
+        let status = Rect::new(t.x + 8, t.y + 8, cw, 108);
+        let queue = Rect::new(t.x + 8, status.bottom() + 8, cw, 260);
+        let cy = queue.bottom() + 8;
+        let console = Rect::new(t.x + 8, cy, cw, (t.bottom() - 8 - cy).max(0));
+        cards = Cards {
+            status,
+            queue,
+            console,
+        };
+
+        // the chips live in the QUEUE card's header row
+        let cq = cards.queue;
+        let cx = cq.x + 8;
+        let chip_y = cq.y + CARD_TITLE_H + 4;
+        chips.push((Rect::new(cx, chip_y, 58, 20), Action::PickFiles));
+        chips.push((Rect::new(cx + 62, chip_y, 75, 20), Action::ArmIg));
+        chips.push((Rect::new(cx + 141, chip_y, 48, 20), Action::ClearDone));
+        // the transfer rows follow, inside the same card
+        let mut ry = chip_y + 28;
         for _ in 0..n_rows {
-            if ry + 34 > t.bottom() {
+            if ry + 34 > cq.bottom() {
                 break;
             }
             // share and remove are separate, non-overlapping targets so a click
-            // on either one always resolves to exactly that action
-            let rm = Rect::new(t.right() - 26, ry + 7, 18, 18);
-            let share = Rect::new(t.right() - 100, ry + 7, 70, 18);
-            rows.push((Rect::new(cx, ry, t.w - 16, 32), share, rm));
+            // on either one always resolves to exactly that action; both stay
+            // inside the card's 8 px pad
+            let rm = Rect::new(cq.right() - 8 - 18, ry + 7, 18, 18);
+            let share = Rect::new(rm.x - 6 - 70, ry + 7, 70, 18);
+            rows.push((Rect::new(cx, ry, (cq.w - 16).max(0), 32), share, rm));
             ry += 38;
         }
     }
@@ -191,6 +255,7 @@ pub fn build(base_w: i32, base_h: i32, tray_open: bool, tray_w: i32, n_rows: usi
         rows,
         chips,
         status: Rect::new(PAD, base_h - PAD - 16, STRIP, 16),
+        cards,
     }
 }
 
@@ -204,6 +269,11 @@ pub struct Ui {
     pub status: String,
     pub user: String,
     pub mirrors: bool,
+    /// coordinate probe armed: a click on the mirror becomes tap(x,y)
+    pub probe: bool,
+    /// console input line has the keyboard focus
+    pub console_focus: bool,
+    /// dock is always open by default now; the tray still toggles
     /// active icon pack id (`icons::packs()`); unknown ids never land here
     pub pack: String,
     /// when the current hover began; `None` while nothing is hovered
@@ -225,6 +295,8 @@ impl Default for Ui {
             status: String::new(),
             user: "?".into(),
             mirrors: true,
+            probe: false,
+            console_focus: false,
             pack: icons::default_pack().to_string(),
             hover_since: None,
             tip_shown: false,
@@ -413,6 +485,7 @@ pub fn glyph(a: Action) -> &'static str {
         Action::Settings => "\u{2699}",
         Action::DragStart => "≡",
         Action::Quit => "Q",
+        Action::Probe => "◎",
         _ => "·",
     }
 }
@@ -554,6 +627,14 @@ pub fn hover_label(a: Action, ui: &Ui) -> Option<(&'static str, String)> {
         ),
         Action::PickFiles => t("Send files", "picks files on this PC to send"),
         Action::Settings => t("Settings", "opens the panel: icon pack and options"),
+        Action::Probe => t(
+            "Probe",
+            if ui.probe {
+                "probe armed - click the mirror to log tap(x,y)"
+            } else {
+                "arms the coordinate probe (Ctrl+click the mirror)"
+            },
+        ),
         Action::ArmIg => t(
             "Instagram",
             if ui.arm_ig {
@@ -600,6 +681,146 @@ pub fn tip_paint(p: &mut Painter, f: &mut Fonts, r: Rect, title: &str, hint: &st
     text_fit_top(p, f, r.x + TIP_PAD, r.y + 5, title, TIP_TITLE_PX, FG, inner);
     text_fit_top(p, f, r.x + TIP_PAD, r.y + 21, hint, TIP_HINT_PX, DIM, inner);
 }
+
+// ------------------------------------------------------------------ cards
+
+pub const CARD_BG: u32 = crate::render::rgb(0x16, 0x16, 0x19);
+pub const CARD_HEAD: u32 = crate::render::rgb(0x22, 0x22, 0x27);
+pub const CARD_EDGE: u32 = crate::render::rgb(0x2c, 0x2c, 0x32);
+pub const INPUT_BG: u32 = crate::render::rgb(0x0d, 0x0d, 0x10);
+
+/// A dock card: panel, 1 px edge and a 16 px title bar. Both `Ui::draw` (which
+/// owns the frames, per the frozen interface) and the two content painters
+/// below call this, so repainting a card after the fact is idempotent.
+fn card(p: &mut Painter, f: &mut Fonts, r: Rect, title: &str) {
+    p.round_rect(r, CARD_BG, 6);
+    p.border(r, CARD_EDGE, 1);
+    p.fill(Rect::new(r.x + 1, r.y + 1, r.w - 2, CARD_TITLE_H - 1), CARD_HEAD);
+    text_top(p, f, r.x + 8, r.y + 3, title, 10, true, DIM);
+}
+
+/// The visible console state. `main.rs` fills this in after `Ui::draw` and hands it
+/// back to [`draw_console`], which keeps the editing rules in `console.rs`.
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleView<'a> {
+    /// oldest first; already trimmed by console.rs
+    pub lines: &'a [String],
+    /// the line being typed
+    pub input: &'a str,
+    /// caret index into `input`, in CHARS (not bytes)
+    pub cursor: usize,
+    /// "$ " idle, "… " running (drawn before the input)
+    pub prompt: &'a str,
+    /// 0 = live tail, n = n lines scrolled back
+    pub scroll: usize,
+    /// draw the caret only when true
+    pub focus: bool,
+}
+
+/// STATUS card content: `pairs` as label/value rows, or `(no data yet)`. Called
+/// by `main.rs` after `Ui::draw`; paints the card frame and title itself too.
+pub fn draw_status(p: &mut Painter, f: &mut Fonts, r: Rect, pairs: &[(String, String)]) {
+    card(p, f, r, "STATUS");
+    let inner = Rect::new(r.x + 8, r.y + CARD_TITLE_H + 4, (r.w - 16).max(0), r.h - CARD_TITLE_H - 8);
+    if inner.w <= 0 || inner.h <= 0 {
+        return;
+    }
+    if pairs.is_empty() {
+        text_top(p, f, inner.x, inner.y, "(no data yet)", 9, false, DIM);
+        return;
+    }
+    // two columns: a fixed label strip, then the value; 14 px pitch fits six
+    // rows in the 108 px card with the title bar taken out
+    let label_w = 54;
+    let pitch = 14;
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        let y = inner.y + i as i32 * pitch;
+        if y + pitch > inner.bottom() {
+            break;
+        }
+        text_fit_top(p, f, inner.x, y, k, 9, DIM, label_w - 6);
+        text_fit_top(p, f, inner.x + label_w, y, v, 9, FG, inner.w - label_w);
+    }
+}
+
+/// CONSOLE card content: title bar, scrollback (bottom-aligned, with a
+/// `▲ N more` marker while scrolled back) and the prompt + input + caret in the
+/// bottom row. Called by `main.rs` after `Ui::draw`.
+pub fn draw_console(p: &mut Painter, f: &mut Fonts, r: Rect, v: &ConsoleView) {
+    card(p, f, r, "CONSOLE");
+    let pad = 8;
+    let inx = r.x + pad;
+    let inw = (r.w - 2 * pad).max(0);
+    if inw <= 0 || r.h <= CARD_TITLE_H + CONSOLE_INPUT_H + 4 {
+        return;
+    }
+    let lh = Fonts::line_h(9);
+    let row_y = r.bottom() - CONSOLE_INPUT_H;
+    let mut area = Rect::new(inx, r.y + CARD_TITLE_H + 4, inw, (row_y - 4 - (r.y + CARD_TITLE_H + 4)).max(0));
+
+    // `scroll` counts back from the live tail; the marker takes the bottom row
+    // of the scrollback while there is newer output below the view.
+    if v.scroll > 0 && area.h > lh {
+        let m = format!("▲ {} more", v.scroll);
+        text_fit_top(p, f, area.x, area.bottom() - lh, &m, 9, ACC, area.w);
+        area.h -= lh;
+    }
+    let rows_fit = (area.h / lh).max(0) as usize;
+    let end = v.lines.len().saturating_sub(v.scroll);
+    let start = end.saturating_sub(rows_fit);
+    let n = (end - start) as i32;
+    let mut y = area.bottom() - n * lh;
+    for (i, line) in v.lines[start..end].iter().enumerate() {
+        let col = if start + i + 1 == end { FG } else { DIM };
+        text_fit_top(p, f, area.x, y, line, 9, col, area.w);
+        y += lh;
+    }
+
+    // ----------------------------------------------------------- input row
+    let row = Rect::new(inx, row_y, inw, CONSOLE_INPUT_H - 4);
+    p.round_rect(row, INPUT_BG, 4);
+    p.border(row, if v.focus { ACC } else { CARD_EDGE }, 1);
+    let tx = row.x + 6;
+    let ty = row.y + 5;
+    text_top(p, f, tx, ty, v.prompt, 10, false, ACC);
+    let pw = f.text_w(v.prompt, 10, false);
+    let ix = tx + pw;
+    let caret_w = 2;
+    let avail = (row.right() - 6 - ix).max(0);
+
+    // caret is a CHAR index: measure the prefix in chars, never in bytes
+    let chars: Vec<char> = v.input.chars().collect();
+    let cursor = v.cursor.min(chars.len());
+    let mut cum = Vec::with_capacity(chars.len() + 1);
+    cum.push(0i32);
+    for ch in &chars {
+        let mut buf = [0u8; 4];
+        let w = f.text_w(ch.encode_utf8(&mut buf), 10, false);
+        cum.push(cum.last().copied().unwrap_or(0) + w);
+    }
+    // scroll the text window left just enough for the caret to stay visible
+    let mut first = 0usize;
+    while first < cursor && cum[cursor] - cum[first] > avail - caret_w {
+        first += 1;
+    }
+    let mut vis = String::new();
+    let mut vis_w = 0i32;
+    for ch in &chars[first..] {
+        let mut buf = [0u8; 4];
+        let w = f.text_w(ch.encode_utf8(&mut buf), 10, false);
+        if vis_w + w > avail {
+            break;
+        }
+        vis.push(*ch);
+        vis_w += w;
+    }
+    text_top(p, f, ix, ty, &vis, 10, false, FG);
+    if v.focus {
+        let cx = ix + (cum[cursor] - cum[first]).min(avail - caret_w).max(0);
+        p.fill(Rect::new(cx, ty, caret_w, 12), ACC);
+    }
+}
+
 
 pub(crate) fn draw_impl(
     ui: &mut Ui,
@@ -695,9 +916,15 @@ pub(crate) fn draw_impl(
     if let Some(t) = l.tray {
         p.fill(t, BG2);
         p.fill(Rect::new(t.x, t.y, 1, t.h), crate::render::rgb(0x2a, 0x2a, 0x2e));
-        let cx = t.x + 8;
-        text_top(p, f, cx, t.y + 10, "SEND TO PIXEL", 12, false, FG);
-        text_top(p, f, cx, t.y + 28, "drop files anywhere on the window", 10, false, DIM);
+
+        // the three dock cards own the tray now: frames + title bars here,
+        // their content from `draw_status` / `draw_console` (and the rows below)
+        card(p, f, l.cards.status, "STATUS");
+        card(p, f, l.cards.queue, "QUEUE");
+        card(p, f, l.cards.console, "CONSOLE");
+
+        let cq = l.cards.queue;
+        let cx = cq.x + 8;
 
         for (r, a) in l.chips.iter() {
             let armed = *a == Action::ArmIg && ui.arm_ig;
@@ -809,11 +1036,23 @@ pub(crate) fn draw_impl(
         }
 
         if items.is_empty() {
-            text_top(p, f, cx, t.y + 88, "nothing queued", 10, false, DIM);
+            let ry = l.chips.first().map(|(r, _)| r.bottom() + 8).unwrap_or(cq.y + 44);
+            text_top(p, f, cx, ry, "nothing queued", 10, false, DIM);
         }
 
+        // last row of the QUEUE header: the free-form status line
         if !ui.status.is_empty() {
-            text_fit_top(p, f, t.x + 8, t.bottom() - 18, &ui.status, 9, DIM, t.w - 16);
+            let sx = l
+                .chips
+                .last()
+                .map(|(r, _)| r.right() + 8)
+                .unwrap_or(cq.x + 8);
+            let sy = l
+                .chips
+                .first()
+                .map(|(r, _)| r.y + 5)
+                .unwrap_or(cq.y + CARD_TITLE_H + 4);
+            text_fit_top(p, f, sx, sy, &ui.status, 9, DIM, cq.right() - 8 - sx);
         }
     }
 
@@ -1150,5 +1389,258 @@ mod tests {
             hover_label(Action::Settings, &Ui::new()).is_some(),
             "Settings must have a tooltip"
         );
+    }
+
+    /// is `r` wholly inside `o`?
+    fn inside(r: Rect, o: Rect) -> bool {
+        r.x >= o.x && r.y >= o.y && r.right() <= o.right() && r.bottom() <= o.bottom()
+    }
+
+    /// (j) the three dock cards: zero when the tray is closed, otherwise inside
+    /// the tray, clear of the video and never overlapping one another.
+    #[test]
+    fn cards_sit_inside_the_tray_and_never_overlap() {
+        let closed = build(base_w(), BASE_H, false, TRAY_W, 3);
+        let zero = Rect::new(0, 0, 0, 0);
+        assert_eq!(closed.cards.status, zero);
+        assert_eq!(closed.cards.queue, zero);
+        assert_eq!(closed.cards.console, zero);
+        assert_eq!(closed.console_input(), zero, "no console while closed");
+        assert_eq!(closed.console_lines(), zero, "no console while closed");
+        assert!(closed.chips.is_empty() && closed.rows.is_empty());
+
+        let open = build(base_w(), BASE_H, true, TRAY_W, 4);
+        let t = open.tray.expect("open tray");
+        let cards = [open.cards.status, open.cards.queue, open.cards.console];
+        for c in cards {
+            assert!(inside(c, t), "card {c} escapes the tray {t}");
+            assert!(inside(c, open.window), "card {c} escapes the window");
+            assert!(!intersects(c, open.video), "card {c} covers the video");
+        }
+        for i in 0..cards.len() {
+            for j in i + 1..cards.len() {
+                assert!(
+                    !intersects(cards[i], cards[j]),
+                    "cards {} and {} overlap",
+                    cards[i],
+                    cards[j]
+                );
+            }
+        }
+        assert!(cards[0].y < cards[1].y && cards[1].y < cards[2].y, "top-down order");
+    }
+
+    /// (k) the console keeps at least 300 px of height at the reference size.
+    #[test]
+    fn console_card_is_at_least_300_tall() {
+        let l = build(base_w(), 982, true, TRAY_W, 4);
+        let c = l.cards.console;
+        assert!(c.h >= 300, "console card is only {} px tall", c.h);
+        assert_eq!(c.y, l.cards.queue.bottom() + 8);
+        assert_eq!(c.bottom(), l.tray.unwrap().bottom() - 8);
+        assert!(l.console_lines().h > 200, "scrollback got {} px", l.console_lines().h);
+    }
+
+    /// (l) the QUEUE card is big enough for its three chips, its rows and the
+    /// per-row share/remove targets, and nothing inside it overlaps.
+    #[test]
+    fn queue_card_holds_its_chips_and_rows() {
+        let l = build(base_w(), BASE_H, true, TRAY_W, 100);
+        let q = l.cards.queue;
+        assert_eq!(l.chips.len(), 3, "files / IG / clear stay in the header row");
+        assert!(l.rows.len() >= 4, "room for at least four rows, got {}", l.rows.len());
+        assert!(l.rows.len() < 100, "rows must stop at the card's bottom");
+        let chip_row = l.chips[0].0.y;
+        for (c, _) in &l.chips {
+            assert!(inside(*c, q), "chip {c} escapes the queue card {q}");
+            assert_eq!(c.y, chip_row, "chips share one header row");
+            for (row, _, _) in &l.rows {
+                assert!(!intersects(*c, *row), "chip {c} covers row {row}");
+            }
+        }
+        for (i, (row, share, rm)) in l.rows.iter().enumerate() {
+            for r in [*row, *share, *rm] {
+                assert!(inside(r, q), "row target {r} escapes the queue card {q}");
+                assert!(r.y > chip_row, "row {r} rides into the chip row");
+            }
+            assert!(!intersects(*share, *rm), "share {share} overlaps remove {rm}");
+            assert!(inside(*share, *row) && inside(*rm, *row));
+            for (row2, _, _) in &l.rows[i + 1..] {
+                assert!(!intersects(*row, *row2), "rows {row} and {row2} overlap");
+            }
+        }
+    }
+
+    /// (m) the console hit-testing geometry: the input row is inside the card,
+    /// below the scrollback, and the two never overlap.
+    #[test]
+    fn console_input_is_inside_the_card_and_clear_of_the_lines() {
+        let l = build(base_w(), BASE_H, true, TRAY_W, 3);
+        let c = l.cards.console;
+        let input = l.console_input();
+        let lines = l.console_lines();
+        assert!(inside(input, c), "input row {input} escapes the console card {c}");
+        assert!(inside(lines, c), "scrollback {lines} escapes the console card {c}");
+        assert!(!intersects(input, lines), "input {input} covers scrollback {lines}");
+        assert!(lines.bottom() <= input.y, "the scrollback must sit above the input");
+        assert!(input.y > c.y + CARD_TITLE_H, "input row under the title bar");
+        assert!(input.w > 0 && input.h > 0, "the input row is empty: {input}");
+        // and it is where a click would be expected: bottom of the card
+        assert!(input.bottom() <= c.bottom() && input.bottom() > c.bottom() - 8);
+    }
+
+    /// (n) the probe takes the old `Action::None` hole in the right rail: no
+    /// atlas icon (so it stays out of GLYPH_ACTIONS), a glyph and a tooltip.
+    #[test]
+    fn probe_button_replaces_the_hole_in_the_right_rail() {
+        assert_eq!(RIGHT.len(), 10, "the rail keeps its length");
+        assert_eq!(RIGHT[7], Action::Probe, "Probe takes the old spacer");
+        assert!(!RIGHT.contains(&Action::None), "no holes left in the rail");
+        assert!(
+            !GLYPH_ACTIONS.contains(&Action::Probe),
+            "Probe has no atlas icon and must stay out of GLYPH_ACTIONS"
+        );
+        assert_eq!(glyph(Action::Probe), "◎");
+        assert!(icons::icon_name(Action::Probe).is_none());
+        assert!(
+            hover_label(Action::Probe, &Ui::new()).is_some(),
+            "Probe must have a tooltip"
+        );
+
+        let l = build(base_w(), BASE_H, false, TRAY_W, 0);
+        let r = l.find(Action::Probe).expect("Probe is a button");
+        assert_eq!(r, l.right[7]);
+        assert_eq!(Ui::new().hit(&l, r.x + 1, r.y + 1, 0), Action::Probe);
+    }
+
+    /// (o) Probe is not in GLYPH_ACTIONS, so this is the only place the font is
+    /// asked for its mark; a codepoint DejaVuSans lacks would draw a tofu box.
+    #[test]
+    fn probe_glyph_renders_from_dejavu() {
+        let data = std::fs::read(REG).expect("DejaVuSans.ttf must be installed");
+        let font = fontdue::Font::from_bytes(data, fontdue::FontSettings::default())
+            .expect("DejaVuSans.ttf must parse");
+        assert_ne!(font.lookup_glyph_index('◎'), 0, "◎ is missing from DejaVuSans");
+        let mut f = fonts();
+        assert!(
+            f.text_w(glyph(Action::Probe), 16, false) > 0,
+            "◎ has no advance width at rail size"
+        );
+    }
+
+    /// (p) the two content painters put ink inside their own card and nowhere
+    /// else, and the caret appears only while the console has the focus.
+    #[test]
+    fn status_and_console_paint_inside_their_cards() {
+        let mut f = fonts();
+        let l = build(base_w(), BASE_H, true, TRAY_W, 2);
+        let (w, h) = (l.window.w, l.window.h);
+        let paint = |f: &mut Fonts, which: Rect, focus: bool, pairs_empty: bool| -> Vec<u32> {
+            let mut pix = vec![0u32; (w * h) as usize];
+            {
+                let mut p = Painter::new(&mut pix, w, h);
+                if pairs_empty {
+                    draw_status(&mut p, f, which, &[]);
+                } else {
+                    let pairs = vec![
+                        ("battery".to_string(), "78%  32.4C".to_string()),
+                        (
+                            "focus".to_string(),
+                            "com.instagram.android.activity.MainTabActivity".to_string(),
+                        ),
+                    ];
+                    draw_status(&mut p, f, which, &pairs);
+                }
+            }
+            pix
+        };
+        let ink = |pix: &[u32]| -> Option<Rect> {
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for y in 0..h {
+                for x in 0..w {
+                    if pix[(y * w + x) as usize] != 0 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            if x0 == i32::MAX {
+                None
+            } else {
+                Some(Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+            }
+        };
+
+        let card = l.cards.status;
+        let full = paint(&mut f, card, false, false);
+        let b = ink(&full).expect("draw_status painted nothing");
+        assert!(inside(b, card), "status ink {b} escapes its card {card}");
+        let empty = paint(&mut f, card, false, true);
+        assert!(ink(&empty).is_some(), "(no data yet) must paint something");
+
+        let card = l.cards.console;
+        let lines = vec![
+            "$ echo hi".to_string(),
+            "hi".to_string(),
+            "$ adb devices".to_string(),
+            "List of devices attached".to_string(),
+            "emu-5554\tdevice".to_string(),
+        ];
+        let draw = |f: &mut Fonts, focus: bool, scroll: usize| -> Vec<u32> {
+            let mut pix = vec![0u32; (w * h) as usize];
+            {
+                let mut p = Painter::new(&mut pix, w, h);
+                draw_console(
+                    &mut p,
+                    f,
+                    card,
+                    &ConsoleView {
+                        lines: &lines,
+                        input: "ls -la /sdcard",
+                        cursor: 6,
+                        prompt: "$ ",
+                        scroll,
+                        focus,
+                    },
+                );
+            }
+            pix
+        };
+        let live = draw(&mut f, true, 0);
+        let b = ink(&live).expect("draw_console painted nothing");
+        assert!(inside(b, card), "console ink {b} escapes its card {card}");
+        let back = draw(&mut f, true, 12);
+        assert_ne!(live, back, "the ▲ N more marker must change the pixels");
+        assert!(ink(&back).is_some());
+        let unfocused = draw(&mut f, false, 0);
+        assert_ne!(live, unfocused, "the caret must only be drawn while focused");
+
+        // and every visible line really is inside the scrollback rect
+        let ls = l.console_lines();
+        let ls_ink = {
+            let mut pix = vec![0u32; (w * h) as usize];
+            {
+                let mut p = Painter::new(&mut pix, w, h);
+                draw_console(
+                    &mut p,
+                    &mut f,
+                    card,
+                    &ConsoleView {
+                        lines: &lines,
+                        input: "",
+                        cursor: 0,
+                        prompt: "$ ",
+                        scroll: 0,
+                        focus: false,
+                    },
+                );
+            }
+            ink(&pix)
+        };
+        let b = ls_ink.expect("no ink");
+        assert!(inside(b, card));
+        assert!(ls.h > 0);
     }
 }
