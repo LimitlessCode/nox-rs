@@ -30,6 +30,66 @@ use x11rb::protocol::Event;
 
 const SCRCPY_PIDFILE: &str = "/tmp/nox-scrcpy.pid";
 const GUI_PIDFILE: &str = "/tmp/nox.pid";
+
+/// Mirror watchdog: how often the main loop checks the decoder, how long a
+/// freshly spawned scrcpy gets to produce its window before we call it dead,
+/// and the respawn backoff ladder. NOX_WATCH=0 turns the sweep off entirely.
+const WATCH_TICK_MS: u64 = 1000;
+const WATCH_GRACE_MS: u64 = 8_000;
+const WATCH_BACKOFF_BASE_MS: u64 = 2_000;
+const WATCH_BACKOFF_CAP_MS: u64 = 60_000;
+
+/// Respawn state for the embedded scrcpy decoder. The 2026-10-20 incident
+/// ("mirror had been dead for 4 days, nothing in the app noticed") is what
+/// this exists to prevent. Healthy == `next_try` is None.
+struct Watch {
+    attempts: u32,
+    /// When (and why) the next respawn attempt fires.
+    next_try: Option<(std::time::Instant, String)>,
+    /// A just-spawned scrcpy needs a few seconds to open its SDL window; no
+    /// death verdicts until the grace expires, or every start looks dead.
+    grace_until: std::time::Instant,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            attempts: 0,
+            next_try: None,
+            grace_until: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Watch {
+    /// Schedule the next respawn: 2, 4, 8, 16, 32, 64, 60… seconds.
+    fn arm(&mut self, reason: &str) {
+        self.attempts = self.attempts.saturating_add(1);
+        let shift = (self.attempts - 1).min(5);
+        let ms = (WATCH_BACKOFF_BASE_MS << shift).min(WATCH_BACKOFF_CAP_MS);
+        self.next_try = Some((
+            std::time::Instant::now() + std::time::Duration::from_millis(ms),
+            reason.to_string(),
+        ));
+    }
+
+    /// A live mirror with an attached window: clear the ladder.
+    fn healthy(&mut self) {
+        self.attempts = 0;
+        self.next_try = None;
+    }
+
+    /// STATUS card row, only while degraded. `None` == say nothing.
+    fn row(&self) -> Option<String> {
+        let (at, reason) = self.next_try.as_ref()?;
+        let secs = at
+            .checked_duration_since(std::time::Instant::now())
+            .map(|d| d.as_secs() + 1)
+            .unwrap_or(1);
+        let reason = if reason.len() > 22 { &reason[..22] } else { reason };
+        Some(format!("DEAD, retry {secs}s ({reason})"))
+    }
+}
 const LOG: &str = "/tmp/nox-rs.log";
 
 /// Where the chosen icon pack is remembered between runs. `NOX_ICONS` still
@@ -172,6 +232,8 @@ struct App {
     geo: Rect,
     drag: Option<(i32, i32, i32, i32)>,
     mirrors: bool,
+    /// decoder watchdog state (see `Watch`)
+    watch: Watch,
     /// the tooltip overlay: our own child window, raised above the video
     tip_win: Window,
     tip_mapped: bool,
@@ -521,6 +583,7 @@ impl App {
             geo: Rect::new(x0, y0, win_w, base_h),
             drag: None,
             mirrors: false,
+            watch: Watch::default(),
             tip_win,
             tip_mapped: false,
             settings_win,
@@ -617,6 +680,9 @@ impl App {
         let _ = std::fs::write(SCRCPY_PIDFILE, child.id().to_string());
         self.scrcpy = Some(child);
         self.mirrors = true;
+        // fresh decoder: no death verdicts while it is still opening its window
+        self.watch.grace_until =
+            std::time::Instant::now() + std::time::Duration::from_millis(WATCH_GRACE_MS);
         let at = self.layout().video;
         // wait for the SDL window, then reparent it into our toplevel
         match self.embed.wait(&self.x, 6000) {
@@ -624,6 +690,7 @@ impl App {
                 match self.embed.attach(&mut self.x, self.win, at) {
                     Ok(()) => {
                         self.ui.status = "mirror attached".into();
+                        self.watch.healthy();
                         // the reparent puts the video on top of our children
                         self.x.raise_above(self.tip_win);
                         if self.x.verbose {
@@ -637,6 +704,87 @@ impl App {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// One watchdog tick, called every WATCH_TICK_MS from the main loop. Runs
+    /// on the UI thread and never forks: liveness is `try_wait()` (a cheap
+    /// syscall) plus a socket read for the window check.
+    fn watch_sweep(&mut self) {
+        if !self.mirrors {
+            return; // control-panel mode or explicitly stopped
+        }
+        if std::env::var("NOX_WATCH").map(|v| v == "0").unwrap_or(false) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.scrcpy.is_none() {
+            // a respawn is scheduled: fire it when the backoff expires
+            if let Some((at, _)) = self.watch.next_try {
+                if now >= at {
+                    self.watch.next_try = None;
+                    self.ui.status = "mirror respawn".into();
+                    if let Err(e) = self.mirror_start() {
+                        self.watch.arm(&e); // try again after the next backoff
+                        eprintln!("watchdog: respawn failed: {e}");
+                        self.ui.status = format!("mirror respawn failed: {e}");
+                    }
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+        if now < self.watch.grace_until {
+            return; // the decoder is still opening its window
+        }
+        // 1. is the child process still alive? (also reaps the zombie)
+        let exited = match self.scrcpy.as_mut().unwrap().try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if exited {
+            let pid = self.scrcpy.as_ref().map(|c| c.id()).unwrap_or(0);
+            self.on_mirror_lost(&format!("scrcpy pid {pid} exited"));
+            return;
+        }
+        // 2. alive but its window is gone (compositor restart, X recovery):
+        // a windowless scrcpy can never come back on its own — restart it.
+        let win_gone = match self.embed.child {
+            Some(c) => self.x.window_geometry(c).is_none(),
+            None => true, // never attached (covers "window never appeared")
+        };
+        if win_gone {
+            self.embed.forget();
+            self.on_mirror_lost("mirror window lost");
+        }
+    }
+
+    /// The decoder is gone for good: reap what is left, forget the embed, and
+    /// arm the respawn ladder. `mirrors` stays true — the watchdog keeps going.
+    fn on_mirror_lost(&mut self, reason: &str) {
+        let pid = self
+            .scrcpy
+            .as_ref()
+            .map(|c| c.id() as i32)
+            .or_else(|| {
+                std::fs::read_to_string(SCRCPY_PIDFILE)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        self.embed.detach(&mut self.x);
+        self.embed.forget();
+        if let Some(mut c) = self.scrcpy.take() {
+            let _ = c.try_wait();
+        }
+        if pid != 0 {
+            let _ = reap(pid, 1500);
+        }
+        let _ = std::fs::remove_file(SCRCPY_PIDFILE);
+        self.watch.arm(reason);
+        eprintln!("watchdog: {reason}; respawn scheduled");
+        self.ui.status = format!("mirror died ({reason}) — restarting");
+        self.dirty = true;
     }
 
     /// `NOX_TIP=0` turns the tooltips off, for A/B runs and for gates that must
@@ -684,7 +832,15 @@ impl App {
         let hot = self.dnd.hovering();
         self.ui.draw(&mut p, &mut self.fonts, &l, &items, hot);
         // the two data cards are painted from live state, after the chrome pass
-        let pairs = self.status.pairs();
+        let mut pairs = self.status.pairs();
+        // while the watchdog is waiting to respawn, say so on the card (and
+        // drop the least-critical row so the card stays at its six-row budget)
+        if let Some(row) = self.watch.row() {
+            if pairs.len() >= 6 {
+                pairs.pop();
+            }
+            pairs.insert(0, ("mirror".into(), row));
+        }
         ui::draw_status(&mut p, &mut self.fonts, l.cards.status, &pairs);
         let view = ui::ConsoleView {
             lines: self.console.lines(),
@@ -1233,6 +1389,7 @@ impl App {
 
     fn run(&mut self) -> Result<(), String> {
         let mut last_geo = std::time::Instant::now();
+        let mut last_watch = std::time::Instant::now();
         loop {
             if STOP.load(Ordering::SeqCst) {
                 return Ok(());
@@ -1246,6 +1403,12 @@ impl App {
                 self.dirty = true;
             }
             self.pump_channels();
+            // decoder watchdog: notice a dead mirror and respawn it. Cheap
+            // enough for every tick; the expensive parts only run on death.
+            if last_watch.elapsed().as_millis() >= WATCH_TICK_MS as u128 {
+                last_watch = std::time::Instant::now();
+                self.watch_sweep();
+            }
             // a still hover produces no X events, so the dwell has to wake the
             // loop itself. Never while dragging: the tooltip is suppressed then
             // and this would spin a repaint every 8 ms.
@@ -1508,6 +1671,20 @@ impl App {
 }
 
 fn write_gui_pidfile() {
+    // A PID file naming a live process other than us is a warning; naming a
+    // dead one is stale (crash, compositor restart, power cut) — remove it so
+    // the next launch does not have to `pgrep` to find out what it is looking at.
+    if let Ok(s) = std::fs::read_to_string(GUI_PIDFILE) {
+        if let Ok(pid) = s.trim().parse::<i32>() {
+            if pid != std::process::id() as i32 && pid_alive(pid) {
+                eprintln!(
+                    "warning: {GUI_PIDFILE} names live pid {pid}; another nox-rs may already be running"
+                );
+            } else {
+                let _ = std::fs::remove_file(GUI_PIDFILE);
+            }
+        }
+    }
     let _ = std::fs::write(GUI_PIDFILE, std::process::id().to_string());
 }
 
@@ -1558,4 +1735,52 @@ fn main() {
         std::process::exit(1);
     }
     let _ = LOG;
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_ladder_doubles_then_caps() {
+        let mut w = Watch::default();
+        let mut expected = [2_000u64, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000];
+        for ms in expected.iter_mut() {
+            w.arm("scrcpy exited");
+            let (at, _) = w.next_try.as_ref().expect("armed");
+            let got = at.duration_since(std::time::Instant::now()).as_millis() as u64;
+            // allow a millisecond of scheduling slop
+            assert!(
+                got + 5 >= *ms && got <= *ms + 5,
+                "attempt {}: expected ~{ms}ms, got {got}ms",
+                w.attempts
+            );
+            *ms = got;
+        }
+    }
+
+    #[test]
+    fn healthy_clears_the_ladder() {
+        let mut w = Watch::default();
+        w.arm("scrcpy exited");
+        w.arm("scrcpy exited");
+        assert!(w.row().is_some());
+        w.healthy();
+        assert!(w.row().is_none());
+        assert_eq!(w.attempts, 0);
+    }
+
+    #[test]
+    fn row_names_the_reason_and_counts_down() {
+        let mut w = Watch::default();
+        w.arm("scrcpy pid 1234 exited");
+        let row = w.row().expect("degraded");
+        assert!(row.contains("DEAD"), "{row}");
+        assert!(row.contains("scrcpy pid 1234"), "{row}");
+    }
+
+    #[test]
+    fn healthy_row_is_silent() {
+        assert!(Watch::default().row().is_none());
+    }
 }
