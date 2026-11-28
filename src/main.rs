@@ -5,18 +5,7 @@
 //! its window is reparented into ours as a child, so it renders on top of our
 //! pixels. Nothing on this thread may fork/exec or block: the compositor is
 //! queried over its IPC socket and every adb call lives on a worker thread.
-use nox_rs::{console, dnd, embed, hypr, icons, probe, queue, render, settings, status, transfer, types, ui, x11};
-#[cfg(feature = "ig-carousel")]
-use nox_rs::igpost;
-#[cfg(feature = "ig-carousel")]
-use nox_ig_carousel::{device as igdev, manifest as igmanifest, plan as igplan, post as igrun};
-
-/// Worker -> UI for the carousel panel: a log line, or the end of the job.
-#[cfg(feature = "ig-carousel")]
-enum IgMsg {
-    Line(String),
-    Done(Result<String, String>),
-}
+use nox_rs::{console, embed, hypr, icons, probe, render, settings, status, transfer, types, ui, x11};
 
 use render::{Fonts, Painter};
 use types::{Action, Rect};
@@ -218,8 +207,6 @@ struct App {
     win: Window,
     ui: ui::Ui,
     embed: embed::Embed,
-    dnd: dnd::Dnd,
-    q: queue::Queue,
     fonts: Fonts,
     cfg: Arc<transfer::Cfg>,
     base_w: i32,
@@ -251,22 +238,6 @@ struct App {
     settings: settings::Settings,
     settings_mapped: bool,
     settings_dirty: bool,
-    /// the pop-out carousel panel: a THIRD managed toplevel, created once and
-    /// mapped only while `ig.open`. The engine it drives lives in the separate
-    /// `nox-ig-carousel` crate; nothing here touches the phone.
-    #[cfg(feature = "ig-carousel")]
-    ig_win: Window,
-    #[cfg(feature = "ig-carousel")]
-    ig_rect: Rect,
-    #[cfg(feature = "ig-carousel")]
-    ig: igpost::Panel,
-    #[cfg(feature = "ig-carousel")]
-    ig_mapped: bool,
-    #[cfg(feature = "ig-carousel")]
-    ig_dirty: bool,
-    /// worker -> UI: progress from the running stage/post job, if any
-    #[cfg(feature = "ig-carousel")]
-    ig_rx: Option<Receiver<IgMsg>>,
     /// dock console: scrollback + the line being typed (never does I/O)
     console: console::Console,
     /// last device snapshot the STATUS card drew
@@ -277,126 +248,6 @@ struct App {
     status_rx: Receiver<(status::Status, (i32, i32))>,
     /// worker -> UI: output lines of the console command, None = finished
     cmd_rx: Option<Receiver<Option<String>>>,
-}
-
-// ------------------------------------------------------- carousel helpers
-//
-// Everything here is feature-gated: a `--no-default-features` build has no
-// panel, no engine and no extra toplevel.
-
-/// The directory the panel scans: `NOX_IG_ROOT`, else the crate's default
-/// (`~/Pictures/ig-carousels`).
-#[cfg(feature = "ig-carousel")]
-fn ig_watch_root() -> String {
-    std::env::var("NOX_IG_ROOT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| nox_ig_carousel::default_root().to_string_lossy().into_owned())
-}
-
-/// Scan the watch directory into panel rows. Read-only, and cheap enough for
-/// the UI thread: one directory listing plus the image headers of each
-/// bundle's slides.
-#[cfg(feature = "ig-carousel")]
-fn ig_rows(root: &str) -> Vec<igpost::Row> {
-    igmanifest::discover(root)
-        .into_iter()
-        .map(|b| igpost::Row {
-            posted: igplan::is_posted_dir(&b.dir),
-            ok: b.ok(),
-            user: b.meta.user.clone().unwrap_or_default(),
-            slides: b.slides.len(),
-            caption_chars: b.caption.chars().count(),
-            issues: b
-                .issues
-                .iter()
-                .map(|i| {
-                    format!(
-                        "{} {}",
-                        if i.is_error() { "error:" } else { "warn:" },
-                        i.msg
-                    )
-                })
-                .collect(),
-            caption: b.caption.clone(),
-            id: b.id.clone(),
-            dir: b.dir.clone(),
-        })
-        .collect()
-}
-
-/// One stage/post job, run on a worker thread. Loads the bundle, makes a
-/// `Plan` (which is the only way to get one, so it is always validated), then
-/// drives the engine. `dry` swaps the adb device for the one that only logs.
-#[cfg(feature = "ig-carousel")]
-fn ig_job(
-    dir: String,
-    user: Option<String>,
-    post: bool,
-    dry: bool,
-    allow_switch: bool,
-    current_user: &str,
-    sink: &mut dyn FnMut(String),
-) -> Result<String, String> {
-    let bundle = igmanifest::load(&dir)?;
-    let plan = igplan::plan(bundle, user.as_deref()).map_err(|issues| {
-        let mut e: Vec<String> = issues
-            .iter()
-            .filter(|i| i.is_error())
-            .map(|i| i.msg.clone())
-            .collect();
-        if e.is_empty() {
-            e.push("bundle is not postable".into());
-        }
-        e.join("; ")
-    })?;
-    let approve = post && !dry;
-    let opt = igrun::Options {
-        user: plan.user.clone(),
-        allow_switch,
-        app: plan.app.clone(),
-        mime: plan.mime.clone(),
-        // Both signals the engine demands are given here: the button is the
-        // human approval, and the bundle's `.confirm` file is the second one.
-        auto_share: approve,
-        approve,
-        first_comment: approve,
-        force: false,
-        evidence: None,
-        timeouts: igrun::Timeouts::default(),
-    };
-    let outcome = if dry {
-        let dev = igdev::DryRunDevice::new().with_current(current_user);
-        let mut log = |pr: igrun::Progress| {
-            sink(format!("[{}] {}", format!("{:?}", pr.phase).to_lowercase(), pr.line))
-        };
-        let out = igrun::run(&dev, &plan, &opt, &mut log)?;
-        for l in dev.lines() {
-            sink(l);
-        }
-        out
-    } else {
-        let dev = igdev::AdbDevice::from_env();
-        let mut log = |pr: igrun::Progress| {
-            sink(format!("[{}] {}", format!("{:?}", pr.phase).to_lowercase(), pr.line))
-        };
-        igrun::run(&dev, &plan, &opt, &mut log)?
-    };
-    let state = if outcome.posted {
-        "posted"
-    } else if outcome.waiting_for_human {
-        "composer ready - tap Share on the phone"
-    } else {
-        "staged"
-    };
-    let mut s = format!("{} slides, {state}", outcome.uris.len());
-    if outcome.first_comment_skipped {
-        s.push_str(" (first comment skipped)");
-    }
-    if let Some(e) = &outcome.evidence {
-        s.push_str(&format!(" - evidence {e}"));
-    }
-    Ok(s)
 }
 
 impl App {
@@ -410,10 +261,6 @@ impl App {
             .unwrap_or_else(|_| format!("Device: {} - Running", cfg.serial));
         let settings_title = format!("Device: {} - Settings", cfg.serial);
         let (sw, sh) = settings::fixed_size();
-        #[cfg(feature = "ig-carousel")]
-        let ig_title = format!("Device: {} - Carousel", cfg.serial);
-        #[cfg(feature = "ig-carousel")]
-        let (iw, ih) = igpost::fixed_size();
         let base_h = env_i("NOX_HEIGHT", 982);
         let pad = ui::PAD;
         let vh = base_h - 2 * pad;
@@ -435,16 +282,7 @@ impl App {
         // toplevel). BOTH toplevels go out in one call: the assignment behind
         // `apply_rules` replaces `windowrulev2` wholesale, so a second call
         // would silently drop the first window's rule.
-        let rule = {
-            #[cfg(feature = "ig-carousel")]
-            {
-                hypr::apply_rules(&[&title, &settings_title, &ig_title])
-            }
-            #[cfg(not(feature = "ig-carousel"))]
-            {
-                hypr::apply_rules(&[&title, &settings_title])
-            }
-        };
+        let rule = hypr::apply_rules(&[&title, &settings_title]);
         if x.verbose {
             println!("hypr rules: {:?}", rule);
         }
@@ -478,22 +316,10 @@ impl App {
         let settings_rect = Rect::new(sx, sy, sw, sh);
         x.move_resize(settings_win, settings_rect);
 
-        // The carousel panel is the third toplevel, placed to the LEFT of the
-        // settings panel so the two can be open at once without covering each
-        // other (and clamped onto the monitor when there is no room).
-        #[cfg(feature = "ig-carousel")]
-        let ig_win = x.new_window(&ig_title, "pixel-nox-carousel", iw as u16, ih as u16)?;
-        #[cfg(feature = "ig-carousel")]
-        let ig_rect = Rect::new((sx - iw - 12).max(0), (top + 24).max(top), iw, ih);
-        #[cfg(feature = "ig-carousel")]
-        x.move_resize(ig_win, ig_rect);
-
         let fonts = Fonts::load(
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         )?;
-        let mut dnd = dnd::Dnd::new();
-        dnd.register(&mut x, win)?;
         // The tooltip needs a window of its own: the reparented video is an X
         // child and always stacks above its parent's pixels, so a tooltip drawn
         // into our framebuffer over the video would never be seen.
@@ -550,27 +376,11 @@ impl App {
             x.map(settings_win);
             x.move_resize(settings_win, settings_rect);
         }
-        // NOX_IG_OPEN=1 starts with the carousel panel up (headless gates)
-        #[cfg(feature = "ig-carousel")]
-        let ig_open = std::env::var("NOX_IG_OPEN")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        #[cfg(feature = "ig-carousel")]
-        let mut ig = igpost::Panel::new();
-        #[cfg(feature = "ig-carousel")]
-        if ig_open {
-            ig.rows = ig_rows(&ig_watch_root());
-            ig.open = true;
-            x.map(ig_win);
-            x.move_resize(ig_win, ig_rect);
-        }
         Ok(App {
             x,
             win,
             ui,
             embed: embed::Embed::new(&title, vw as u16, vh as u16),
-            dnd,
-            q: queue::Queue::new(),
             fonts,
             cfg,
             base_w,
@@ -594,18 +404,6 @@ impl App {
             settings,
             settings_mapped: settings_open,
             settings_dirty: true,
-            #[cfg(feature = "ig-carousel")]
-            ig_win,
-            #[cfg(feature = "ig-carousel")]
-            ig_rect,
-            #[cfg(feature = "ig-carousel")]
-            ig,
-            #[cfg(feature = "ig-carousel")]
-            ig_mapped: ig_open,
-            #[cfg(feature = "ig-carousel")]
-            ig_dirty: true,
-            #[cfg(feature = "ig-carousel")]
-            ig_rx: None,
             console,
             status: status::Status::default(),
             dev: (0, 0),
@@ -615,13 +413,7 @@ impl App {
     }
 
     fn layout(&self) -> ui::Layout {
-        ui::build(
-            self.base_w,
-            self.base_h,
-            self.ui.tray_open,
-            self.tray_w,
-            self.q.items.len(),
-        )
+        ui::build(self.base_w, self.base_h, self.ui.tray_open, self.tray_w)
     }
 
     // ------------------------------------------------------------ mirror
@@ -828,9 +620,7 @@ impl App {
         let (w, h) = (l.window.w, l.window.h);
         let pix = self.x.framebuffer(w as u16, h as u16);
         let mut p = Painter::new(pix, w, h);
-        let items = self.q.items.clone();
-        let hot = self.dnd.hovering();
-        self.ui.draw(&mut p, &mut self.fonts, &l, &items, hot);
+        self.ui.draw(&mut p, &mut self.fonts, &l);
         // the two data cards are painted from live state, after the chrome pass
         let mut pairs = self.status.pairs();
         // while the watchdog is waiting to respawn, say so on the card (and
@@ -864,7 +654,7 @@ impl App {
         let now = std::time::Instant::now();
         // never over a live drag: a tab that follows the pointer is noise, and
         // during a window move the whole layout is sliding around
-        let tip = if self.tips_on() && self.drag.is_none() && !self.dnd.hovering() {
+        let tip = if self.tips_on() && self.drag.is_none() {
             self.ui.take_tooltip(l, now, &mut self.fonts)
         } else {
             self.ui.forget_tip(now);
@@ -952,205 +742,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------ carousel panel
-
-    #[cfg(feature = "ig-carousel")]
-    fn ig_refresh(&mut self) {
-        let rows = ig_rows(&ig_watch_root());
-        let n = rows.len();
-        let bad = rows.iter().filter(|r| !r.ok).count();
-        let posted = rows.iter().filter(|r| r.posted).count();
-        self.ig.set_rows(rows);
-        let plural = |k: usize, word: &str| {
-            if k == 1 {
-                format!("{k} {word}")
-            } else {
-                format!("{k} {word}s")
-            }
-        };
-        self.ig.push_log(format!(
-            "scanned {}: {}, {} with errors, {} posted",
-            ig_watch_root(),
-            plural(n, "bundle"),
-            bad,
-            posted
-        ));
-        self.ig_dirty = true;
-    }
-
-    /// Map or unmap the carousel panel, and rescan on open.
-    #[cfg(feature = "ig-carousel")]
-    fn ig_set_open(&mut self, open: bool) {
-        if self.ig.open == open {
-            return;
-        }
-        self.ig.open = open;
-        self.ig.hover = None;
-        if open {
-            self.ig_refresh();
-            self.x.map(self.ig_win);
-            self.x.move_resize(self.ig_win, self.ig_rect);
-            self.ig_mapped = true;
-            self.ig_dirty = true;
-        } else {
-            self.x.unmap(self.ig_win);
-            self.ig_mapped = false;
-        }
-        eprintln!(
-            "carousel: {} window=0x{:x} bundles={} dry_run={}",
-            if open { "open" } else { "closed" },
-            self.ig_win,
-            self.ig.rows.len(),
-            self.ig.dry_run
-        );
-    }
-
-    /// A click inside the carousel panel.
-    #[cfg(feature = "ig-carousel")]
-    fn ig_click(&mut self, x: i32, y: i32) {
-        match self.ig.hit(x, y) {
-            igpost::IAct::Close => self.ig_set_open(false),
-            igpost::IAct::Refresh => self.ig_refresh(),
-            igpost::IAct::Select(i) => {
-                if i != self.ig.sel && i < self.ig.rows.len() {
-                    self.ig.sel = i;
-                    self.ig_dirty = true;
-                }
-            }
-            igpost::IAct::DryRun => {
-                self.ig.dry_run = !self.ig.dry_run;
-                self.ig.push_log(if self.ig.dry_run {
-                    "dry-run on: nothing is sent to the phone".to_string()
-                } else {
-                    "dry-run off: a post really posts".to_string()
-                });
-                self.ig_dirty = true;
-            }
-            igpost::IAct::AllowSwitch => {
-                self.ig.allow_switch = !self.ig.allow_switch;
-                self.ig.push_log(if self.ig.allow_switch {
-                    "switch-user allowed: a run may move the phone to the bundle's user"
-                        .to_string()
-                } else {
-                    "switch-user blocked: runs stay in the profile the phone is on".to_string()
-                });
-                self.ig_dirty = true;
-            }
-            igpost::IAct::Stage => self.ig_start(false),
-            igpost::IAct::Post => self.ig_start(true),
-            igpost::IAct::None => {}
-        }
-    }
-
-    /// Start a job on a worker thread. The UI thread only copies the row's
-    /// directory: loading, validating and every adb call happen over there.
-    #[cfg(feature = "ig-carousel")]
-    fn ig_start(&mut self, post: bool) {
-        if self.ig.busy {
-            self.ig.push_log("busy: one job at a time");
-            self.ig_dirty = true;
-            return;
-        }
-        let Some(row) = self.ig.selected().cloned() else {
-            self.ig.push_log("select a bundle first");
-            self.ig_dirty = true;
-            return;
-        };
-        if !row.ok && post {
-            self.ig.push_log(format!("{}: fix the errors first", row.id));
-            self.ig_dirty = true;
-            return;
-        }
-        let dry = self.ig.dry_run;
-        // Only an explicit NOX_IG_USER may switch the phone's profile. Without
-        // one the run stays on the user the mirror is showing.
-        let user = std::env::var("NOX_IG_USER").ok().filter(|s| !s.is_empty());
-        let current = self.ui.user.trim_start_matches('U').to_string();
-        self.ig.push_log(format!(
-            "{} {} ({})",
-            if post { "post" } else { "stage" },
-            row.id,
-            if dry { "dry-run" } else { "live" }
-        ));
-        self.ig.busy = true;
-        self.ig_dirty = true;
-        let (tx, rx) = mpsc::channel();
-        self.ig_rx = Some(rx);
-        let dir = row.dir.clone();
-        let allow_switch = user.is_some() || self.ig.allow_switch;
-        std::thread::spawn(move || {
-            let tx_line = tx.clone();
-            let mut sink = move |s: String| {
-                let _ = tx_line.send(IgMsg::Line(s));
-            };
-            let r = ig_job(dir, user, post, dry, allow_switch, &current, &mut sink);
-            let _ = tx.send(IgMsg::Done(r));
-        });
-    }
-
-    /// Drain the job channel. Non-blocking; false when nothing arrived.
-    #[cfg(feature = "ig-carousel")]
-    fn pump_ig(&mut self) -> bool {
-        let Some(rx) = self.ig_rx.take() else {
-            return false;
-        };
-        let mut changed = false;
-        let mut done = false;
-        loop {
-            match rx.try_recv() {
-                Ok(IgMsg::Line(l)) => {
-                    self.ig.push_log(l);
-                    changed = true;
-                }
-                Ok(IgMsg::Done(r)) => {
-                    match r {
-                        Ok(s) => self.ig.push_log(s),
-                        Err(e) => self.ig.push_log(format!("error: {e}")),
-                    }
-                    self.ig.busy = false;
-                    done = true;
-                    changed = true;
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    // the worker died without a report: never leave it "busy"
-                    self.ig.busy = false;
-                    done = true;
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if !done {
-            self.ig_rx = Some(rx);
-        } else {
-            // a post writes `.nox-posted`: rescan so the badges tell the truth
-            let rows = ig_rows(&ig_watch_root());
-            self.ig.set_rows(rows);
-        }
-        if changed {
-            self.ig_dirty = true;
-        }
-        changed
-    }
-
-    /// Paint the carousel panel, if it is open. Same SHM framebuffer pass as
-    /// the settings panel, pointed at this window's size.
-    #[cfg(feature = "ig-carousel")]
-    fn paint_ig(&mut self) {
-        self.ig_dirty = false;
-        if !self.ig.open || !self.ig_mapped {
-            return;
-        }
-        let (w, h) = igpost::fixed_size();
-        let pix = self.x.framebuffer(w as u16, h as u16);
-        let mut p = Painter::new(pix, w, h);
-        self.ig.draw(&mut p, &mut self.fonts);
-        self.x.present(self.ig_win);
-    }
-
-    // ------------------------------------------------------------ console
+    // ------------------------------------------------------ console
 
     /// Drain the two worker channels: device snapshots and console output.
     /// Called once per loop iteration; never blocks.
@@ -1187,10 +779,6 @@ impl App {
         if finished {
             self.cmd_rx = None;
             self.console.set_running(false);
-            changed = true;
-        }
-        #[cfg(feature = "ig-carousel")]
-        if self.pump_ig() {
             changed = true;
         }
         if changed {
@@ -1273,29 +861,6 @@ impl App {
         self.dirty = true;
     }
 
-    fn set_tray(&mut self, open: bool) {
-        self.ui.tray_open = open;
-        // the layout just changed under the pointer: take the tip down and make
-        // the next one wait for a fresh dwell
-        self.ui.forget_tip(std::time::Instant::now());
-        let (w, h) = self.ui.window_size(self.base_w, self.base_h, self.tray_w);
-        self.geo = Rect::new(self.x0, self.y0, w, h);
-        self.x.move_resize(self.win, self.geo);
-        if open {
-            eprintln!(
-                "tray: open window={}x{}+{}+{} queue={}",
-                w,
-                h,
-                self.x0,
-                self.y0,
-                self.q.items.len()
-            );
-        } else {
-            eprintln!("tray: closed window={w}x{h}+{}+{}", self.x0, self.y0);
-        }
-        self.dirty = true;
-    }
-
     // ------------------------------------------------------------ actions
 
     fn act(&mut self, a: Action) {
@@ -1308,10 +873,6 @@ impl App {
                 } else if let Err(e) = self.mirror_start() {
                     eprintln!("mirror: {e}");
                 }
-            }
-            Action::Transfers => {
-                let open = !self.ui.tray_open;
-                self.set_tray(open);
             }
             Action::Probe => {
                 if self.ui.probe {
@@ -1328,36 +889,9 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Action::ArmIg => {
-                self.ui.arm_ig = !self.ui.arm_ig;
-                self.q.share_after = self.ui.arm_ig;
-                self.dirty = true;
-            }
-            Action::ClearDone => {
-                self.q.clear_done();
-                self.dirty = true;
-            }
-            Action::RemoveRow(i) => {
-                self.q.remove(i);
-                self.dirty = true;
-            }
-            Action::ShareRow(i) => {
-                let tx = self.q.sender();
-                let cfg = self.cfg.clone();
-                self.q.share(cfg, i, tx);
-                self.ui.status = format!("sharing row {i}");
-                self.dirty = true;
-            }
             Action::Settings => {
                 let open = !self.settings.open;
                 self.panel_set_open(open);
-            }
-            Action::IgPost => {
-                #[cfg(feature = "ig-carousel")]
-                {
-                    let open = !self.ig.open;
-                    self.ig_set_open(open);
-                }
             }
             Action::DragStart => {}
             other => {
@@ -1399,9 +933,6 @@ impl App {
                 got = true;
                 self.on_event(ev);
             }
-            if self.q.poll() {
-                self.dirty = true;
-            }
             self.pump_channels();
             // decoder watchdog: notice a dead mirror and respawn it. Cheap
             // enough for every tick; the expensive parts only run on death.
@@ -1412,7 +943,7 @@ impl App {
             // a still hover produces no X events, so the dwell has to wake the
             // loop itself. Never while dragging: the tooltip is suppressed then
             // and this would spin a repaint every 8 ms.
-            let tips_ok = self.tips_on() && self.drag.is_none() && !self.dnd.hovering();
+            let tips_ok = self.tips_on() && self.drag.is_none();
             if tips_ok && self.ui.tip_pending(std::time::Instant::now()) {
                 self.dirty = true;
             }
@@ -1421,10 +952,6 @@ impl App {
             }
             if self.settings_dirty {
                 self.paint_settings();
-            }
-            #[cfg(feature = "ig-carousel")]
-            if self.ig_dirty {
-                self.paint_ig();
             }
             // cheap geometry watch: catches the compositor moving us, and is a
             // socket read, not a fork
@@ -1463,25 +990,9 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
-        if let Some(paths) = self.dnd.handle(&mut self.x, &ev) {
-            if !paths.is_empty() {
-                eprintln!("dnd: drop {} item(s): {:?}", paths.len(), paths);
-                let cfg = self.cfg.clone();
-                self.q.add(cfg, &paths, self.ui.arm_ig);
-                eprintln!("queue: +{} ({} total)", paths.len(), self.q.items.len());
-                self.set_tray(true);
-                self.ui.status = format!("queued {}", paths.len());
-                self.dirty = true;
-            }
-        }
         match ev {
             Event::Expose(e) => {
                 // every one of our toplevels raises Expose; route it by window
-                #[cfg(feature = "ig-carousel")]
-                if e.window == self.ig_win {
-                    self.ig_dirty = true;
-                    return;
-                }
                 if e.window == self.settings_win {
                     self.settings_dirty = true;
                 } else {
@@ -1524,25 +1035,13 @@ impl App {
             }
             Event::MotionNotify(m) => {
                 // each panel is its own window: its coordinates are its own
-                #[cfg(feature = "ig-carousel")]
-                if m.event == self.ig_win {
-                    if self.ig.hover_at(m.event_x as i32, m.event_y as i32) {
-                        self.ig_dirty = true;
-                    }
-                    return;
-                }
                 if m.event == self.settings_win {
                     if self.settings.hover_at(m.event_x as i32, m.event_y as i32) {
                         self.settings_dirty = true;
                     }
                     return;
                 }
-                let a = self.ui.hit(
-                    &self.layout(),
-                    m.event_x as i32,
-                    m.event_y as i32,
-                    self.q.items.len(),
-                );
+                let a = self.ui.hit(&self.layout(), m.event_x as i32, m.event_y as i32);
                 if self.ui.note_hover(Some(a), std::time::Instant::now()) {
                     self.dirty = true;
                 }
@@ -1555,11 +1054,6 @@ impl App {
                 }
             }
             Event::ButtonPress(b) => {
-                #[cfg(feature = "ig-carousel")]
-                if b.event == self.ig_win {
-                    self.ig_click(b.event_x as i32, b.event_y as i32);
-                    return;
-                }
                 if b.event == self.settings_win {
                     self.panel_click(b.event_x as i32, b.event_y as i32);
                     return;
@@ -1586,7 +1080,7 @@ impl App {
                 if wants_keys != self.ui.console_focus {
                     self.set_console_focus(wants_keys);
                 }
-                let a = self.ui.hit(&l, px, py, self.q.items.len());
+                let a = self.ui.hit(&l, px, py);
                 // the click is the answer: drop the tooltip until the pointer
                 // rests on something again
                 self.ui.forget_tip(std::time::Instant::now());
@@ -1603,13 +1097,6 @@ impl App {
             }
             Event::ButtonRelease(_) => self.drag = None,
             Event::LeaveNotify(lv) => {
-                #[cfg(feature = "ig-carousel")]
-                if lv.event == self.ig_win {
-                    if self.ig.hover_at(-1, -1) {
-                        self.ig_dirty = true;
-                    }
-                    return;
-                }
                 if lv.event == self.settings_win {
                     // leaving the panel un-highlights the row under the pointer
                     if self.settings.hover_at(-1, -1) {

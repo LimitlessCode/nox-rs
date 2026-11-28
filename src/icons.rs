@@ -95,19 +95,13 @@ pub fn icon_name(a: Action) -> Option<&'static str> {
         Action::Rotate => "rotate",
         Action::ScreenOff => "screen-off",
         Action::Mirror => "mirror",
-        Action::Transfers => "transfers",
-        Action::PickFiles => "pick-files",
-        Action::ArmIg => "arm-ig",
-        Action::ClearDone => "clear-done",
         Action::Settings => "settings",
         Action::DragStart => "drag",
         Action::Quit => "quit",
         // no atlas icon: Probe draws its glyph from `ui::glyph` (and must stay
         // out of GLYPH_ACTIONS, which asserts atlas coverage)
         Action::Probe => return None,
-        // no atlas icon either: the carousel panel draws `▦` from `ui::glyph`
-        Action::IgPost => return None,
-        Action::None | Action::ShareRow(_) | Action::RemoveRow(_) => return None,
+        Action::None => return None,
     })
 }
 
@@ -157,8 +151,7 @@ mod tests {
     #[test]
     fn non_icon_actions_map_to_none() {
         assert!(icon_name(Action::None).is_none());
-        assert!(icon_name(Action::ShareRow(0)).is_none());
-        assert!(icon_name(Action::RemoveRow(0)).is_none());
+        assert!(icon_name(Action::Probe).is_none());
         assert!(for_action(Action::None, "lucide", RAIL_PX).is_none());
     }
 

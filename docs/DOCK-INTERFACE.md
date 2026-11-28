@@ -1,5 +1,16 @@
 # Dock + console + probe — frozen interface (swarm split)
 
+> **2026-11-28 addendum:** the QUEUE card and the transfer pipeline were removed
+> with the Instagram carousel panel (see `AUTOMATION-IDEAS.md` §6.2). The dock
+> is now **STATUS + CONSOLE** (`Cards` has no `queue` field), `build()` takes
+> four arguments (no `n_rows`), the right rail is
+> `[ScreenOff, Mirror, Settings, Probe, DragStart, Quit]` (length 6),
+> `Ui::draw(p, f, l)` has no items/drop-hot arguments, and `hit(l, x, y)` has
+> no `n_rows`. The transfer `Action`s (`Transfers`, `PickFiles`, `ArmIg`,
+> `ClearDone`, `ShareRow`, `RemoveRow`, `IgPost`) are gone from `types.rs`.
+> The geometry notes below describe the pre-removal contract and are kept for
+> the swarm-split history.
+
 Backlog items 1-3 from `docs/AUTOMATION-IDEAS.md`. Three workers run in parallel
 on **disjoint files**; the lead keeps `main.rs`, `types.rs`, `lib.rs` and does the
 wiring afterwards. Everything here is agreed **before** the work starts — if a

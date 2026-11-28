@@ -124,7 +124,34 @@ Pipeline to build:
 | 10 | App drawer, pull, notifications feed | M | general-purpose device ops |
 | 11 | Multi-device serial picker | M | fleet work later |
 
-### 6.1 Shipped 2026-10-21 (deepseek-flash swarm + lead wiring)
+## 6.2 Removed 2026-11-28: the Instagram carousel panel and the file-transfer pipeline
+
+Both are gone from the app, on purpose:
+
+- **Instagram:** the `ig-carousel` cargo feature, the `nox-ig-carousel` crate
+  (still in git history at `00eb257`), `src/igpost.rs`, the pop-out carousel
+  toplevel, `Action::IgPost`/`Action::ArmIg`, and the `NOX_IG_*` env vars. The
+  carousel skill's posting engine lives on in git history if it is ever needed
+  again; nothing in the chrome references it now.
+- **File transfer:** `src/queue.rs` (the QUEUE card, its chips and rows),
+  `src/dnd.rs` (X11 drag-and-drop), `transfer::push`/`share_uri`/
+  `ensure_user`/`self_test`, the `xfer-selftest` bin, the `Cfg` helper-bin
+  fields (`push_bin`/`pull_bin`/`share_bin`/`shots`), and the
+  `Transfers`/`PickFiles`/`ClearDone`/`ShareRow`/`RemoveRow` actions. The dock
+  is STATUS + CONSOLE; the console gained the height the QUEUE card freed
+  (>= 560 px at base_h 982).
+
+What deliberately stays: the adb **input verbs** (`transfer::shell/input/tap/
+swipe/key/text/start/screen_off/current_user`) — they are the console, the
+status poller, the probe and the rail buttons. The `~/.local/bin/pixel-push|
+pull|share` helper scripts also stay: the Python `pixel-nox` original still
+uses them; they are no longer part of this repo's dependency graph.
+
+Backlog consequences: items #6 (IG staging → post → assert) and the IG section
+(§3) are moot for the app; the substrate items (#4 selector layer, #5 recipe
+DSL, #7 scrcpy flags, #8 watchdog) remain valid and are now the whole game.
+
+## 6.1 Shipped 2026-10-21 (deepseek-flash swarm + lead wiring)
 
 - **Dock is permanent.** Three cards — STATUS (battery/temp, adb user, screen,
   focus, uptime), QUEUE (chips + the old file list), CONSOLE. `NOX_DOCK=0`
