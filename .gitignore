@@ -1,1 +1,21 @@
+# Rust / cargo
 target/
+**/*.rs.bk
+
+# runtime state lives in /tmp (outside the repo), but ignore it here too in
+# case someone runs the app from a source checkout with relative paths
+nox.pid
+nox-scrcpy.pid
+nox-rs.log
+
+# editor / OS
+*.swp
+*.swo
+.idea/
+.vscode/
+.DS_Store
+
+# scratch from gates and shots
+*.ppm
+nox-shot-*.png
+nox-verify-*

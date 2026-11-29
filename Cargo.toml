@@ -6,6 +6,12 @@ name = "nox-rs"
 version = "0.1.0"
 edition = "2021"
 description = "pixel-nox in Rust: Hyprland-managed X11 chrome around an embedded scrcpy mirror"
+license = "Apache-2.0"
+authors = ["nox-rs developers"]
+repository = "https://github.com/LimitlessCode/nox-rs"
+readme = "README.md"
+keywords = ["scrcpy", "android", "hyprland", "x11", "mirror"]
+categories = ["multimedia", "os::linux-apis"]
 
 [dependencies]
 x11rb = { version = "0.14", features = ["shm"] }
