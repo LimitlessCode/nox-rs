@@ -160,9 +160,31 @@ impl Layout {
 
 /// Pure geometry: no state, so tests can assert the invariants directly.
 pub fn build(base_w: i32, base_h: i32, tray_open: bool, tray_w: i32) -> Layout {
-    let vh = base_h - 2 * PAD;
-    let vw = Layout::video_width(base_w);
-    let video = Rect::new(PAD + STRIP + GAP, PAD, vw, vh);
+    let avail_x = PAD + STRIP + GAP;
+    let avail_w = (base_w - 2 * (PAD + STRIP + GAP)).max(1);
+    let avail_h = (base_h - 2 * PAD).max(1);
+    // The video keeps the phone's aspect and is centred in the space between
+    // the rails, so a live resize reflows instead of distorting. At the
+    // reference size (604x982) this lands exactly on the frozen contract rect
+    // (66, 6, 472, 970); at any other size the video scales with it.
+    const PHONE_AR: f64 = 1440.0 / 2960.0;
+    let wide = avail_w as f64 / avail_h as f64 > PHONE_AR;
+    let vw = if wide {
+        (avail_h as f64 * PHONE_AR).round() as i32
+    } else {
+        avail_w
+    };
+    let vh = if wide {
+        avail_h
+    } else {
+        (avail_w as f64 / PHONE_AR).round() as i32
+    };
+    let video = Rect::new(
+        avail_x + ((avail_w - vw) / 2).max(0),
+        PAD + ((avail_h - vh) / 2).max(0),
+        vw.max(1),
+        vh.max(1),
+    );
     let total_w = if tray_open {
         base_w + TRAY_GAP + tray_w
     } else {
@@ -171,7 +193,7 @@ pub fn build(base_w: i32, base_h: i32, tray_open: bool, tray_w: i32) -> Layout {
     let window = Rect::new(0, 0, total_w, base_h);
 
     let lx = PAD;
-    let rx = PAD + STRIP + GAP + vw + GAP;
+    let rx = avail_x + avail_w + GAP;
     let left: Vec<Rect> = (0..LEFT.len())
         .map(|i| Rect::new(lx, PAD + 4 + i as i32 * PITCH, BTN, BTN))
         .collect();
@@ -867,6 +889,33 @@ mod tests {
             if let Some(t) = l.tray {
                 assert!(t.right() <= l.window.right(), "tray {t} escapes the window");
             }
+        }
+    }
+
+    /// (a2) live resize: the video keeps the phone's aspect, is centred in the
+    /// space between the rails, and no button ever covers it — at any size.
+    #[test]
+    fn resized_window_reflows_around_the_video() {
+        // wider than the phone aspect: height-limited, centred horizontally
+        let l = build(800, 982, false, TRAY_W);
+        let v = l.video;
+        assert_eq!(v.h, 982 - 2 * PAD, "height-limited video fills the height");
+        assert!(v.w < 800 - 2 * (PAD + STRIP + GAP), "width must be aspect-fit");
+        let ar = v.w as f64 / v.h as f64;
+        assert!((ar - 1440.0 / 2960.0).abs() < 0.01, "aspect broken: {ar}");
+        let left_gap = v.x - (PAD + STRIP + GAP);
+        assert_eq!(left_gap, (800 - 2 * (PAD + STRIP + GAP)) - v.w - left_gap,
+            "video must be centred in the available strip");
+
+        // taller than the phone aspect: width-limited, centred vertically
+        let l2 = build(604, 1200, false, TRAY_W);
+        assert_eq!(l2.video.w, 604 - 2 * (PAD + STRIP + GAP));
+        assert!(l2.video.h < 1200 - 2 * PAD);
+        assert!(l2.video.y > PAD, "centred vertically, not pinned to the top");
+
+        // and the rails stay clear of the video at odd sizes
+        for r in l.left.iter().chain(l.right.iter()) {
+            assert!(!intersects(*r, v), "button {r} covers video {v}");
         }
     }
 

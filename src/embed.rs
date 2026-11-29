@@ -132,7 +132,7 @@ impl Embed {
             self.child = None;
             return;
         };
-        if g.x == at.x && g.y == at.y && g.w == self.vw as i32 && g.h == self.vh as i32 {
+        if g.x == at.x && g.y == at.y && g.w == at.w && g.h == at.h {
             self.at = at;
             return;
         }

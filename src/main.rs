@@ -28,6 +28,11 @@ const WATCH_GRACE_MS: u64 = 8_000;
 const WATCH_BACKOFF_BASE_MS: u64 = 2_000;
 const WATCH_BACKOFF_CAP_MS: u64 = 60_000;
 
+/// Live-resize floors: below these the chrome degenerates (rails overlap the
+/// video, cards vanish), so a resize that would go under them is clamped.
+const MIN_BASE_W: i32 = 430;
+const MIN_BASE_H: i32 = 380;
+
 /// Respawn state for the embedded scrcpy decoder. The 2026-10-20 incident
 /// ("mirror had been dead for 4 days, nothing in the app noticed") is what
 /// this exists to prevent. Healthy == `next_try` is None.
@@ -1029,6 +1034,21 @@ impl App {
                         self.y0 = want.y;
                         self.geo = want;
                         self.x.move_resize(self.win, want);
+                    }
+                } else {
+                    // Live resize: after the settle window, a compositor-driven
+                    // resize is the user's. Accept it — the next redraw rebuilds
+                    // the layout from the new base size and refits the video
+                    // child, so the whole chrome reflows instead of clipping.
+                    let (mut bw, bh) = (self.geo.w, self.geo.h);
+                    if self.ui.tray_open {
+                        bw -= ui::TRAY_GAP + self.tray_w;
+                    }
+                    let bw = bw.max(MIN_BASE_W);
+                    let bh = bh.max(MIN_BASE_H);
+                    if bw != self.base_w || bh != self.base_h {
+                        self.base_w = bw;
+                        self.base_h = bh;
                     }
                 }
                 self.dirty = true;

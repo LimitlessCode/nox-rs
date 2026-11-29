@@ -41,6 +41,9 @@ top of our pixels; everything else around it is ours.
   reaps it and respawns with a 2s-doubling backoff (capped at 60s), and says
   so on the STATUS card. The "mirror was dead for 4 days and nothing noticed"
   failure mode is designed out.
+- **Live resize**: drag the window edge any time — the chrome reflows, the
+  video keeps the phone's aspect (1440:2960) centred between the rails, and
+  the embedded scrcpy child follows. Floors: 430×380 base chrome.
 - **Tooltips** on every button, drawn in a raised child window; hover 400 ms.
 
 ## Build
@@ -71,7 +74,7 @@ would drop the float.
 | var | default | what |
 |---|---|---|
 | `NOX_SERIAL` | `DEFAULTSERIAL` | adb serial to mirror |
-| `NOX_HEIGHT` | `982` | window height (the video is `height − 12` tall) |
+| `NOX_HEIGHT` | `982` | initial window height; the window is freely resizable after that |
 | `NOX_DOCK` | `1` | `0` = the old narrow chrome without the dock |
 | `NOX_TRAY_W` | `360` | dock width |
 | `NOX_MIRROR` | `1` | `0` = control-panel mode, no decoder (tests) |
